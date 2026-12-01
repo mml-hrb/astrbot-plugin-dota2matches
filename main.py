@@ -4246,6 +4246,12 @@ class Dota2Plugin(Star):
                     client.chat.completions.create(
                         model=model,
                         messages=messages,
+                        # 这两个采样参数**故意保留**，与专用通道的「一律不发」不同：
+                        # 话题判定只要一个「是/否」，温度 0 让每次判定一致，
+                        # 8 个 token 足够、且比放开生成长文本快得多。
+                        # 若默认模型换成只认默认值的新架构，这里会吃 400 ——
+                        # 但外层有降级链（先退 text_chat，再不通就按「不是我的」放行），
+                        # 影响仅限于这一次判定，不会波及消息本身。
                         temperature=0,
                         max_tokens=8,
                         extra_body={"enable_thinking": False},
@@ -5063,8 +5069,6 @@ class Dota2Plugin(Star):
         tools = dota_tools.build_tool_specs(include_write=include_write)
         rounds = max(1, int(self.cfg("nlu_chat_tool_rounds", 3) or 3))
         max_calls = max(1, int(self.cfg("nlu_chat_tool_max_calls", 6) or 6))
-        temperature = float(self.cfg("llm_temperature", 0.7) or 0)
-        max_tokens = int(self.cfg("llm_max_tokens", 0) or 0) or None
 
         messages: list[dict] = [
             {
@@ -5084,8 +5088,6 @@ class Dota2Plugin(Star):
                 reply = await client.chat_with_tools(
                     messages,
                     tools,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
                 )
             except Exception as e:  # noqa: BLE001 - 失败回落单轮，不能吞消息
                 logger.error(
@@ -5138,8 +5140,6 @@ class Dota2Plugin(Star):
                 final = await client.chat_with_tools(
                     messages,
                     [],
-                    temperature=temperature,
-                    max_tokens=max_tokens,
                 )
                 answer = final.content or answer
             except Exception as e:  # noqa: BLE001
@@ -8337,8 +8337,6 @@ class Dota2Plugin(Star):
             reply = await client.chat(
                 "你是一个连通性测试助手，只回答用户要求的内容，不要添加任何多余的话。",
                 "请只回复两个字：可用",
-                temperature=0.0,
-                max_tokens=32,
             )
         except LLMRequestError as e:
             elapsed = time.monotonic() - started
@@ -9603,12 +9601,9 @@ class Dota2Plugin(Star):
             return None
         try:
             logger.info("[dota2] 闲聊回退到插件专用模型")
-            max_tokens = int(self.cfg("llm_max_tokens", 0) or 0)
             return await client.chat(
                 system_prompt,
                 prompt,
-                temperature=float(self.cfg("llm_temperature", 0.7) or 0),
-                max_tokens=max_tokens or None,
             )
         except LLMRequestError as e:
             logger.error(f"[dota2] 闲聊走专用模型失败（{client.endpoint}）：{e}")
@@ -9731,8 +9726,6 @@ class Dota2Plugin(Star):
         #: 「上游断流」在文案里彻底消失，于是每次都像「又超时了」）。
         last_error: LLMRequestError | None = None
         if client is not None:
-            max_tokens = int(self.cfg("llm_max_tokens", 0) or 0)
-            temperature = float(self.cfg("llm_temperature", 0.7) or 0)
             if retries_override is None:
                 retries = max(0, int(self.cfg("llm_stream_retries", 3) or 0))
             else:
@@ -9753,8 +9746,6 @@ class Dota2Plugin(Star):
                     text = await client.chat(
                         system_prompt,
                         prompt,
-                        temperature=temperature,
-                        max_tokens=max_tokens or None,
                     )
                 except LLMRequestError as e:
                     last_error = e

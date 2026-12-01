@@ -2715,12 +2715,11 @@ STRATZ 的 `match` 与 OpenDota 的 `/matches/{id}` 不是「字段多少」的�
 | `llm_api_key` | 空 | 插件专用 API Key（OpenAI 兼容）。**只承载长文分析**（分析 / 单场 / 监听短评 / 定时播报）；闲聊与工具调用不占这条通道 |
 | `llm_base_url` | 空 | 专用通道接口地址；也可只填服务商名（`deepseek`/`kimi`/`qwen`/`zhipu`/`siliconflow`/`openrouter`/`ollama`）自动补全 |
 | `llm_model` | 空 | 专用通道模型名，如 `deepseek-chat`。使用专用 Key 时必填 |
-| `llm_temperature` | 0.7 | 专用通道采样温度，复盘建议 0.3~0.7 |
-| `llm_max_tokens` | 0 | 专用通道最大输出长度，0 = 不限制。报告被截断时可调大 |
-| `llm_timeout` | 300 | 专用通道请求超时（秒）。**超时不回退重试**，所以这里要一次给够：实测写正文最慢一次 137 秒 |
+| `llm_timeout` | 300 | **多久没收到新内容就判死**（秒），不是整次请求的总时长。流式下每收到一段就重新计时，长报告不会被它卡掉：实测写正文 285 秒仍能完整收完 |
+| `llm_first_token_timeout` | 60 | 首包硬阈值（秒）。专用通道 60 秒还没吐出第一个 token 就判这次失败，立刻在同一条通道重试——中转站上游是间歇性故障，等满 `llm_timeout` 只是把时间耗在死角里 |
+| `llm_stream_retries` | 3 | 同通道重试次数。首包超时、中途断流、5xx、限流都算「这次不行」；鉴权 / 配置错误不重试（重发一百次也一样）。重试用尽才回退 AstrBot 默认模型 |
 | `llm_proxy` | 空 | 专用通道专用代理，留空不跟随 `http_proxy` |
-| `llm_fallback_on_error` | true | 专用通道失败（鉴权 / 限流 / 连不上 / 5xx）时自动回退 AstrBot 提供商重试一次 |
-| `llm_fallback_on_timeout` | false | 超时是否也回退重试。默认关闭：换通道不解决「模型慢」，代价是用户再等一整轮（详见「分析任务台账」一节） |
+| `llm_fallback_on_error` | true | 专用通道重试用尽仍失败时回退 AstrBot 提供商 |
 | `analysis_system_prompt` | 内置 | 分析报告的系统提示词，可自定义人设与输出规范 |
 | `analysis_as_image` | true | 长报告转图片发送；用框架自带的本地 Pillow 渲染，不访问远程 t2i 服务；渲染失败时回退为文本 |
 | `zh_names` | true | 英雄 / 道具 / 技能名输出国服官方中文。先查包内对照表与本地缓存，都没有才联网补译一次 |
@@ -3228,6 +3227,8 @@ python export_kb.py --dry-run  # 只统计
 - `_generate_two_step` 里**归因步超时不再退回单步** —— 那等于把同一轮等待再走一遍。
   非超时的失败仍按老规矩退回单步（多一步是为了更准，不是为了多一次失败机会）。
 - 用户显式打开 `llm_fallback_on_timeout` 时仍会回退，留给「网络抖动、宁可多等也要出报告」的人。
+  （2026-11-27 起该配置项已移除：超时的处理统一为「同通道快速重试 → 用尽才回退」，
+  不再有「超时是否回退」这个开关。）
 
 失败原因记在实例字段 `_last_report_error`（15 分钟有效），由 `_llm_failure_notice()`
 渲染成给人看的一句话：超时就说「模型 300 秒没有返回，这次放弃了」，鉴权失败就说

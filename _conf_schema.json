@@ -287,18 +287,6 @@
     "default": "",
     "hint": "例如 deepseek-chat 、gpt-4o-mini 、qwen-plus 。使用专用 API Key 时必填。"
   },
-  "llm_temperature": {
-    "description": "专用模型采样温度",
-    "type": "float",
-    "default": 0.7,
-    "hint": "0~2，越低越稳定。复盘类分析建议 0.3~0.7。仅对专用 API Key 通道生效。"
-  },
-  "llm_max_tokens": {
-    "description": "专用模型最大输出长度",
-    "type": "int",
-    "default": 0,
-    "hint": "0 表示不限制（由服务商默认值决定）。报告被截断时可调大，例如 4096。仅对专用 API Key 通道生效。"
-  },
   "two_step_report": {
     "description": "两步生成战报（先归因、再写作）",
     "type": "bool",

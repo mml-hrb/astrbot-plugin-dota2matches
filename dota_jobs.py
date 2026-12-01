@@ -199,9 +199,13 @@ class JobRegistry:
             if job.status == RUNNING:
                 job.status = LOST
                 job.finished = job.finished or time.time()
-                job.error = job.error or "插件重启，这个任务没有走完"
+                job.error = job.error or "已中断（插件重启），这个任务没有走完"
             self._jobs[job.key] = job
         self.prune()
+        # 标记必须落盘：只改内存的话，文件上仍写着 ``running`` ——
+        # 下次重启读回来又是一条幽灵记录，翻 jobs.json 排查时也会被这行误导。
+        # load 一次启动只跑一遍，多写一次几 KB 的文件可以忽略。
+        self.save()
 
     def save(self) -> None:
         """把台账写盘（原子替换）。失败只吞掉 —— 台账不该影响分析本身。"""

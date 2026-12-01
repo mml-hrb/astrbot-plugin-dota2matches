@@ -1872,8 +1872,9 @@ class ProviderToolClient:
 
     * system 提示词走 ``system_prompt`` 参数，不能留在 contexts 里
       （见 :func:`split_system_prompt`）；
-    * ``temperature`` / ``max_tokens`` 由 AstrBot 的提供商配置决定，这里传了
-      也不生效 —— 保留参数只为对上调用签名；
+    * 采样温度与输出长度**不提供参数**：这条通道用的是 AstrBot 提供商自己的
+      配置，传了也不生效。与自建通道保持一致（那边 2026-12-01 起也不再发送，
+      因为新一代模型会对非默认值直接返回 400）；
     * 工具 schema 要走 AstrBot 的 ``ToolSet``（含 jsonschema 校验）。
     """
 
@@ -1906,8 +1907,6 @@ class ProviderToolClient:
         messages: list[dict],
         tools: list[dict],
         *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
         tool_choice: Any = "auto",
     ) -> ToolReply:
         """带工具的一轮对话。
@@ -1938,9 +1937,6 @@ class ProviderToolClient:
         self,
         system_prompt: str,
         user_prompt: str,
-        *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
     ) -> str:
         """不带工具的普通一轮（闲聊的单轮兜底走它）。"""
         try:
@@ -2158,14 +2154,23 @@ class OpenAICompatibleClient:
         system_prompt: str,
         user_prompt: str,
         *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
         stream: bool = False,
     ) -> dict:
         """组装请求体。
 
         ``stream`` 只由 :meth:`chat` 决定（它固定开）——
         :meth:`chat_with_tools` 走自己的 ``build_tool_payload``，理由见那里的注释。
+
+        2026-12-01 起只发「模型 + 消息 + 是否流式」，不再带任何采样参数：
+
+        * **输出长度上限**：OpenAI 的新一代模型已不接受 ``max_tokens``（要求换成
+          ``max_completion_tokens``），而本插件从未真正依赖它；
+        * **采样温度**：同一批新模型只接受默认值，发 ``temperature: 0.7`` 会直接
+          400（``Only the default (1) value is supported``）。
+
+        这两个参数都是「老模型能收、新模型报错」，而插件没有能力预知对面是哪一代。
+        与其在参数名和取值范围上押宝，不如一个都不发，交给服务商默认值 ——
+        这也是官方 SDK 在不指定这些参数时的行为。
         """
         payload: dict[str, Any] = {
             "model": self.model,
@@ -2175,10 +2180,6 @@ class OpenAICompatibleClient:
             ],
             "stream": bool(stream),
         }
-        if temperature is not None:
-            payload["temperature"] = float(temperature)
-        if max_tokens:
-            payload["max_tokens"] = int(max_tokens)
         return payload
 
     def _headers(self, accept: str) -> dict[str, str]:
@@ -2534,9 +2535,6 @@ class OpenAICompatibleClient:
         self,
         system_prompt: str,
         user_prompt: str,
-        *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
     ) -> str:
         """调用模型并返回正文（**流式**收发，完整拼好再返回）。
 
@@ -2558,8 +2556,6 @@ class OpenAICompatibleClient:
         payload = self.build_payload(
             system_prompt,
             user_prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
             stream=True,
         )
         return await asyncio.to_thread(self._stream_sync, payload)
@@ -2572,8 +2568,6 @@ class OpenAICompatibleClient:
         messages: list[dict],
         tools: list[dict],
         *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
         tool_choice: Any = "auto",
     ) -> dict:
         """组装带 ``tools`` 的请求体。
@@ -2597,10 +2591,6 @@ class OpenAICompatibleClient:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
-        if temperature is not None:
-            payload["temperature"] = float(temperature)
-        if max_tokens:
-            payload["max_tokens"] = int(max_tokens)
         return payload
 
     @staticmethod
@@ -2649,8 +2639,6 @@ class OpenAICompatibleClient:
         messages: list[dict],
         tools: list[dict],
         *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
         tool_choice: Any = "auto",
     ) -> "ToolReply":
         """带工具的一轮对话。
@@ -2670,8 +2658,6 @@ class OpenAICompatibleClient:
         payload = self.build_tool_payload(
             messages,
             tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
             tool_choice=tool_choice,
         )
         data = await asyncio.to_thread(self._post_sync, payload)
