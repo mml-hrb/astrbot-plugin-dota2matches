@@ -45,6 +45,7 @@ except Exception:  # noqa: BLE001
 try:  # 插件目录被作为包加载时的相对导入
     from . import (
         dota_chat,
+        dota_conv,
         dota_cron,
         dota_esports,
         dota_fight_commentary,
@@ -77,6 +78,7 @@ try:  # 插件目录被作为包加载时的相对导入
         build_watch_comment_prompt,
         call_llm,
         inject_attribution,
+        normalize_cache_mode,
         resolve_provider,
         split_report_prompt,
     )
@@ -97,8 +99,10 @@ try:  # 插件目录被作为包加载时的相对导入
         format_match_list,
         format_player_profile,
         format_summary_block,
+        event_watch_text,
         hero_meta_rows,
         hname,
+        is_event_mode,
         match_position,
         mode_text,
         normalize_focus_ids,
@@ -115,6 +119,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import dota_chat  # type: ignore[no-redef]
+    import dota_conv  # type: ignore[no-redef]
     import dota_cron  # type: ignore[no-redef]
     import dota_esports  # type: ignore[no-redef]
     import dota_fight_commentary  # type: ignore[no-redef]
@@ -146,6 +151,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
         build_watch_comment_prompt,
         call_llm,
         inject_attribution,
+        normalize_cache_mode,
         resolve_provider,
         split_report_prompt,
     )
@@ -166,8 +172,10 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
         format_match_list,
         format_player_profile,
         format_summary_block,
+        event_watch_text,
         hero_meta_rows,
         hname,
+        is_event_mode,
         match_position,
         mode_text,
         normalize_focus_ids,
@@ -462,6 +470,16 @@ NLU_CANCEL_WORDS = frozenset(
 
 #: 等待确认的超时时间（秒）
 NLU_CONFIRM_TTL = 120
+
+#: 话题判定的「对话延续窗口」（秒）。
+#:
+#: 在这个窗口内助手刚答过话，就把「最近回答过 N 轮」作为一条线索塞进判定
+#: prompt —— 大约 20 字，换来的是一句「我记得我给你弄了个表情包插件的啊」
+#: 不会被当成新话题放行。**不是硬短路**：判不判仍由模型决定，窗口只提供
+#: 语境，所以「帮我画张图」这类明确换事的句子照样能被判否。
+#:
+#: 15 分钟是照聊天节奏定的：中场看个复盘、回来说两句，都还在同一场对话里。
+TOPIC_STICKY_SECONDS = 15 * 60
 
 #: 「上一份战报的焦点」记多久（秒）。
 #:
@@ -1905,7 +1923,9 @@ class Dota2Plugin(Star):
 
         self._jobs.stage("正在拆责任归因（模型第 1/2 步）")
         started = time.time()
-        table = await self._call_report_llm(build_attribution_prompt(common), umo=umo)
+        table = await self._call_report_llm(
+            build_attribution_prompt(common), umo=umo, prompt_cache="auto"
+        )
         if not table or len(table.strip()) < 40:
             if self._is_timeout_error():
                 logger.warning(
@@ -1922,8 +1942,12 @@ class Dota2Plugin(Star):
         )
 
         self._jobs.stage("归因完成，正在写正文（模型第 2/2 步）")
+        # prompt_cache="auto"：正文步的提示词以归因步那一段 common 开头
+        # （见 ``build_attribution_prompt`` 的 docstring），前缀逐字相同，
+        # 所以这一步能把上一步写进缓存的对局数据整段按 0.05 倍读回来。
+        # 关掉它反而是亏的 —— 那会重新按 1 倍付一遍整段数据。
         text = await self._call_report_llm(
-            inject_attribution(prompt, table), umo=umo
+            inject_attribution(prompt, table), umo=umo, prompt_cache="auto"
         )
         if not text:
             # 不再退回单步重跑：那等于把刚花掉的一次调用原样再花一次，
@@ -2089,11 +2113,29 @@ class Dota2Plugin(Star):
                 recent_matches, economy_samples = (
                     await self.api.get_player_matches_enriched(focus_id, recent_count)
                 )
+                raw_matches = recent_matches
                 recent_matches = [
                     m
-                    for m in recent_matches
+                    for m in raw_matches
+                    # 本场自己不算「本场之外的近期战绩」
                     if int(m.get("match_id") or 0) != int(match_id)
+                    # 活动模式也不算：它们的地图与经济规则都被改过，混进
+                    # 「最近 N 场」会让短评把一次活动局的离谱数据当成他的
+                    # 正常水平（见 dota_format.EVENT_GAME_MODE）。
+                    and not is_event_mode(m)
                 ]
+                # 剔掉的场次若计入过 economy_samples，这个数会虚高，渲染出来
+                # 就是「仅 10/7 场可用」这种自相矛盾的句子，必须同步扣掉。
+                kept_ids = {
+                    int(m.get("match_id") or 0) for m in recent_matches
+                }
+                dropped_economy = sum(
+                    1
+                    for m in raw_matches
+                    if int(m.get("match_id") or 0) not in kept_ids
+                    and m.get("gold_per_min") is not None
+                )
+                economy_samples = max(0, int(economy_samples) - dropped_economy)
             except OpenDotaError as e:
                 logger.debug(f"[dota2] 获取 {focus_id} 近期状态上下文失败: {e}")
                 continue
@@ -3742,6 +3784,141 @@ class Dota2Plugin(Star):
         """
         return self.history.messages(umo)
 
+    async def _nlu_chat_messages_merged(self, umo: str) -> list[dict[str, str]]:
+        """闲聊要用的历史：插件自己那份 **+** 宿主会话库那份，去重后合并。
+
+        背景（用户原话，2026-12-01）：「dota闲聊和外面的上下文好像不通」。
+
+        插件用 ``@take_over_event`` 接管后，AstrBot 那条链路既不读也不写
+        会话库，于是两边各记各的账：插件只知道 Dota 这半小时，别的插件和
+        默认模型只知道漫画 / 备份那一场。用户一句话被判「不是 Dota」放行，
+        接手的模型手里是另一份历史 —— 既接不上话，人格也换了个人。
+
+        合并方向是「以宿主为底」：插件每轮都写回了宿主
+        （:meth:`_nlu_share_round`），宿主天然是超集，还能顺带把别处的对话
+        带进来。写回失败时由 :func:`dota_conv.merge_messages` 兜住，
+        插件独有的尾部会被补上。
+
+        关掉 ``nlu_share_host_context`` 就退回旧行为（只看插件自己那份）。
+        """
+        plugin_msgs = self._nlu_chat_messages(umo)
+        if not self.cfg("nlu_share_host_context", True):
+            return plugin_msgs
+        try:
+            turns = int(
+                self.cfg("nlu_host_context_turns", dota_conv.DEFAULT_TURNS) or 0
+            )
+        except (TypeError, ValueError):
+            turns = dota_conv.DEFAULT_TURNS
+        if turns <= 0:
+            turns = dota_conv.DEFAULT_TURNS
+        host_msgs = await dota_conv.read_recent(self.context, umo, turns=turns)
+        return dota_conv.trim_messages(
+            dota_conv.merge_messages(plugin_msgs, host_msgs)
+        )
+
+    async def _chat_system_prompt(self, umo: str) -> tuple[str, str]:
+        """闲聊 / 定时播报共用的系统提示词：**宿主人格优先**，其次配置，最后内置。
+
+        为什么收成一个方法：插件里有三处会「以机器人的身份说话」（现场闲聊、
+        定时任务、定时播报）。各写一份的话，必然出现「聊天换了人格、准点推送
+        还是老玩家口吻」这种半吊子状态 —— 用户要的是同一个人。
+
+        人格解析失败只退到内置口吻，不让它影响这一轮回答。
+
+        Returns:
+            ``(系统提示词, 人格标签)``。标签是给人看的（日志里用），
+            形如 ``宿主人格(609字)`` / ``内置口吻`` —— 「人格没生效」这类问题
+            以前只能靠猜，现在日志里一眼能看到。
+        """
+        persona_prompt = ""
+        if self.cfg("nlu_use_host_persona", True):
+            try:
+                persona_prompt = await dota_conv.resolve_persona_prompt(
+                    self.context, umo
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[dota2] 取宿主人格失败，用内置口吻：{e}")
+                persona_prompt = ""
+        label = "内置口吻"
+        if persona_prompt:
+            label = f"宿主人格({len(persona_prompt)}字)"
+            logger.debug(f"[dota2] 已套用宿主人格（{len(persona_prompt)} 字）")
+        return (
+            dota_chat.build_chat_system_prompt(
+                str(self.cfg("nlu_chat_system_prompt", "") or ""),
+                persona_prompt=persona_prompt,
+            ),
+            label,
+        )
+
+    async def _nlu_share_round(self, umo: str, question: str, reply: str) -> None:
+        """把刚答完的一轮写回宿主会话库 —— 「判否也不断片」的关键一半。
+
+        插件接管了事件，宿主那条链路就**不会**把这一轮写进会话库。不补写的话，
+        在默认模型看来这半小时从未发生过：下一次某句被判「不是 Dota」放行，
+        它拿着十几分钟前的旧上下文、配上另一个人格开口，用户看到的就是
+        「整个出戏」。
+
+        **失败一律吞掉**（只记 debug 日志）：历史写不进去是宿主侧的债，
+        不能因此让用户这一轮收不到回答。
+        """
+        if not self.cfg("nlu_share_host_context", True):
+            return
+        try:
+            ok = await dota_conv.append_round(self.context, umo, question, reply)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[dota2] 写回宿主会话异常（{umo}）：{e}")
+            return
+        if ok:
+            logger.debug(f"[dota2] 已把本轮写回宿主会话（{umo}）")
+
+    def _nlu_topic_hints(self, umo: str) -> tuple[list[str], str]:
+        """话题判定要用的两个廉价信号：助手最近说过什么、这场对话还在不在。
+
+        2026-12-01 的事故：连着四十分钟都在聊 Dota，一句「我记得我给你弄了
+        个表情包插件的啊」却判成了「否」，放行给默认模型 —— 人格与历史双双
+        断裂。当时判定 prompt 只带**上一轮**（用户一句 + 机器人前 80 字），
+        模型看不出「这是一场正在进行的对话，而这句是在接着聊」。
+
+        补的两个信号都很便宜（合计约 200 字 ≈ 140 token，且**不随对话增长**）：
+
+        * ``recent_bot``：助手最近 3 条回复的**开头**（各 60 字），由旧到新；
+        * ``session_note``：一句话说清「最近 15 分钟内助手刚回答过 N 轮」。
+
+        刻意不塞全文、也不扩到三轮用户原话：判定只需要认出「在延续」，
+        不需要读懂整场戏。判定调用的成本之所以低，正是因为这里克制。
+
+        Returns:
+            ``(助手最近几条回复的开头, 会话状态一句话)``；取不到就是空。
+        """
+        try:
+            rows = self.history.turns(umo)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[dota2] 取话题判定线索失败：{e}")
+            return [], ""
+        if not rows:
+            return [], ""
+        bot_rows = [row for row in rows if str(row.get("role")) == "bot"]
+        recent_bot = [
+            dota_router.truncate(str(row.get("text") or ""), 60)
+            for row in bot_rows[-3:]
+        ]
+        now = time.time()
+        fresh = 0
+        for row in bot_rows:
+            try:
+                ts = float(row.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if now - ts <= TOPIC_STICKY_SECONDS:
+                fresh += 1
+        note = ""
+        if fresh:
+            minutes = int(TOPIC_STICKY_SECONDS // 60)
+            note = f"最近 {minutes} 分钟内这个助手刚回答过 {fresh} 轮。"
+        return [line for line in recent_bot if line], note
+
     def _nlu_remember_match(
         self,
         umo: str,
@@ -4176,10 +4353,16 @@ class Dota2Plugin(Star):
             return False
 
         prev_user, prev_bot = self._nlu_prev_turn(umo)
+        # 除了上一轮原文，再补两个便宜信号（助手最近说过什么 / 这场对话还在
+        # 不在）。见 :meth:`_nlu_topic_hints`：2026-12-01 那次「表情包插件」
+        # 被判否，就是因为判定只看得到上一轮，看不出这是一场进行中的对话。
+        recent_bot, session_note = self._nlu_topic_hints(umo)
         prompt = dota_router.build_user_prompt(
             question,
             prev_user=prev_user,
             prev_bot=prev_bot,
+            recent_bot=recent_bot,
+            session_note=session_note,
         )
         try:
             timeout = float(self.cfg("nlu_topic_timeout", 3.0) or 3.0)
@@ -4413,7 +4596,10 @@ class Dota2Plugin(Star):
             chain.append(
                 ProviderToolClient(provider, label=self._provider_label(provider))
             )
-        client = self._dedicated_client()
+        # 工具循环里每轮的 messages 是「上一轮 + 增量」，前缀天然稳定，
+        # 所以这条回退通道值得开缓存（真能连续命中）；和逐波核验那种
+        # 「写完就再也不读」的一次性长文不是一回事。
+        client = self._dedicated_client(prompt_cache="auto")
         if client is not None:
             chain.append(client)
         return chain
@@ -5264,8 +5450,10 @@ class Dota2Plugin(Star):
         tools_on = self._chat_tools_available()
         # 上几轮对话：带工具时**作为真正的多轮消息**前置（见 _run_tool_loop），
         # 不带工具时退化成一段文本注入上下文 —— 单轮调用没有 messages 序列，
-        # 只能这么给。两种形态给的都是同一份历史，口径不会分叉。
-        history = self._nlu_chat_messages(umo) if tools_on else []
+        # 只能这么给。**两条分支用的是同一份**（插件历史 + 宿主会话库），
+        # 否则一关工具就等于把外面的对话丢了，口径还会分叉。
+        merged = await self._nlu_chat_messages_merged(umo)
+        history = merged if tools_on else []
         try:
             # local_only：只拿本地事实，不预取任何网络数据。要什么数据
             # 由模型自己调工具要 —— 插件猜错一次，答案就整段跑偏。
@@ -5278,6 +5466,11 @@ class Dota2Plugin(Star):
                 include_history=not tools_on,
                 quoted=quoted,
                 quoted_from_report=quoted_from_report,
+                history_lines=[
+                    f"{'用户' if msg.get('role') == 'user' else '机器人'}: "
+                    f"{msg.get('content')}"
+                    for msg in merged
+                ],
             )
         except Exception as e:  # noqa: BLE001 - 兜底失败也要放行，不能吞消息
             logger.error(f"[dota2] 闲聊兜底收集数据失败: {e}", exc_info=True)
@@ -5286,9 +5479,10 @@ class Dota2Plugin(Star):
         prompt = dota_chat.build_chat_prompt(
             question, context, tooled=tools_on
         )
-        system_prompt = dota_chat.build_chat_system_prompt(
-            str(self.cfg("nlu_chat_system_prompt", "") or "")
-        )
+        # AstrBot 给这个会话配的人格。插件自己调模型，**不经过宿主的请求组装
+        # 链路**（``_ensure_persona_and_skills``），人格从来没被拼进来 ——
+        # 用户原话：「dota闲聊不会套用 astr 的人格设定」。
+        system_prompt, persona_label = await self._chat_system_prompt(umo)
         reply: str | None = None
         trace = ""
         pending: list[str] = []
@@ -5310,6 +5504,7 @@ class Dota2Plugin(Star):
         tool_calls = len([x for x in trace.split("; ") if x]) if trace else 0
         logger.info(
             f"[dota2] 自然语言交给模型: {question[:48]!r} "
+            f"人格={persona_label} "
             f"名单={len(context.watchers)}人 "
             f"会话比赛={len(context.session_matches)} "
             f"工具调用={tool_calls if tools_on else '未启用'} "
@@ -5329,6 +5524,7 @@ class Dota2Plugin(Star):
         include_history: bool = True,
         quoted: str = "",
         quoted_from_report: bool = False,
+        history_lines: list[str] | None = None,
     ) -> dota_chat.ChatContext:
         """收集一次「带插件数据的回答」所需的会话语境。
 
@@ -5347,6 +5543,11 @@ class Dota2Plugin(Star):
                 序列（:meth:`_nlu_chat_messages`），两处都注入等于同一段
                 对话出现两遍，还会把提示词撑长。不带工具的单轮路径只能
                 用文本形态，传 ``True``。
+            history_lines: 调用方**已经算好的**历史文本行（可选）。传了就用它，
+                不再自己从插件历史里渲染 —— 自然语言主路径要用**合并了宿主
+                会话**的那份（:meth:`_nlu_chat_messages_merged`），两条分支
+                （开 / 关工具）必须用同一份上下文，否则关掉工具就等于丢了
+                外面的对话。定时任务 / 播报不传，走原来的插件历史。
         """
         return await dota_chat.collect_chat_context(
             self.api,
@@ -5360,10 +5561,18 @@ class Dota2Plugin(Star):
             # 最近发生过什么」以及每场比赛自己的开赛时间。
             recent_matches=self._nlu_recent_match_rows(umo, limit=8),
             # 最近几轮对话：模型要靠它消解指代（「那他昨天呢」）。
-            # 去掉最后一条 —— 那是本次这句话，已经在【用户的问题】里了。
-            # 带工具的路径传 include_history=False，改走真正的多轮消息。
+            # 调用方给了 history_lines 就用它（那份合并了宿主会话）；
+            # 否则退回插件自己的历史，并去掉最后一条 —— 那是本次这句话，
+            # 已经在【用户的问题】里了。带工具的路径传 include_history=False，
+            # 改走真正的多轮消息。
             history=(
-                self._nlu_chat_lines(umo)[:-1] if include_history else []
+                (
+                    history_lines
+                    if history_lines is not None
+                    else self._nlu_chat_lines(umo)[:-1]
+                )
+                if include_history
+                else []
             ),
             # 本条消息**引用**的那条消息的正文（QQ「回复」）。适配器构造
             # message_str 时不带它，所以只能由入口单独取出来给到上下文。
@@ -5630,6 +5839,10 @@ class Dota2Plugin(Star):
                     # 只记用户说的话，机器人自己的回复从来不记 —— 于是历史里
                     # 全是用户自说自话，模型下一轮根本不知道上一轮答了什么。
                     self._nlu_log_line(umo, "bot", reply)
+                    # 同一轮也写回**宿主的**会话库：插件接管了事件，宿主那条
+                    # 链路不会记这一笔。不补的话，下一句被判「不是 Dota」放行
+                    # 时，默认模型手里的历史还停在十几分钟前（见 dota_conv）。
+                    await self._nlu_share_round(umo, effective or text, reply)
                     async for item in self._emit(event, reply, as_image=False):
                         yield item
                 # 写操作的确认请求**由插件原样发出**，不让模型转述：
@@ -9149,9 +9362,8 @@ class Dota2Plugin(Star):
             "不要复述这句话本身，也不要说「我这就去」这类空话。"
         )
         prompt = dota_chat.build_chat_prompt(ask, context, tooled=True)
-        system_prompt = dota_chat.build_chat_system_prompt(
-            str(self.cfg("nlu_chat_system_prompt", "") or "")
-        )
+        # 定时任务也是「机器人在群里说话」，人格必须跟现场闲聊一致。
+        system_prompt, _persona_label = await self._chat_system_prompt(umo)
         reply, trace, pending = await self._nlu_chat_agent(
             None, prompt, system_prompt, umo=umo, allow_write=False
         )
@@ -9358,9 +9570,8 @@ class Dota2Plugin(Star):
             logger.error(f"[dota2] 定时播报收集数据失败：{e}", exc_info=True)
             return None
         prompt = dota_chat.build_chat_prompt(question, context)
-        system_prompt = dota_chat.build_chat_system_prompt(
-            str(self.cfg("nlu_chat_system_prompt", "") or "")
-        )
+        # 准点播报同样沿用会话人格：否则「聊天是一个口吻、准点推送是另一个」。
+        system_prompt, _persona_label = await self._chat_system_prompt(umo)
         return await self._call_report_llm(prompt, umo=umo, system_prompt=system_prompt)
 
     def _binding_for_umo(self, umo: str) -> dict | None:
@@ -9554,8 +9765,16 @@ class Dota2Plugin(Star):
         """读取插件专用 API Key（空字符串表示未配置）。"""
         return str(self.cfg("llm_api_key", "") or "").strip()
 
-    def _dedicated_client(self) -> OpenAICompatibleClient | None:
-        """按配置构造专用模型客户端；未配置 key 时返回 None。"""
+    def _dedicated_client(self, *, prompt_cache: str = "off") -> OpenAICompatibleClient | None:
+        """按配置构造专用模型客户端；未配置 key 时返回 None。
+
+        Args:
+            prompt_cache: 提示词缓存策略，见 :data:`dota_analyzer.PROMPT_CACHE_MODES`。
+                **默认 ``off``**：这条通道的绝大多数调用是一次性长文（逐波核验、
+                赛后短评、团战解说），前缀写完就再也读不回来，而 OpenAI 对
+                GPT-5.6 之后的模型按 1.25 倍收写入费 —— 等于白发 25%。
+                只有「两步生成」那种前后共享同一段长前缀的调用才传 ``auto``。
+        """
         api_key = self._llm_api_key()
         if not api_key:
             return None
@@ -9566,7 +9785,30 @@ class Dota2Plugin(Star):
             timeout=float(self.cfg("llm_timeout", 300) or 300),
             first_token_timeout=float(self.cfg("llm_first_token_timeout", 60) or 60),
             proxy=str(self.cfg("llm_proxy", "") or ""),
+            prompt_cache=prompt_cache,
         )
+
+    def _report_cache_mode(self, requested: str = "") -> str:
+        """把「配置总开关」和「这一次调用有没有共享前缀」合成一个策略。
+
+        三档，默认 ``smart``：
+
+        * ``never``  —— 一律不写缓存（连两步生成也不写）；
+        * ``always`` —— 一律交给服务商默认（旧行为，2026-12-01 之前就是这样）；
+        * ``smart``  —— 只有调用方明确说有共享前缀的才开（当前只给两步生成）。
+
+        ``smart`` 的依据不是感觉：``build_attribution_prompt`` 的 docstring 写明
+        「前缀与第二步逐字相同」，所以归因步写进去的 common 段，正文步能命中；
+        而逐波核验每波日志都不同、共享前缀只有 ~700 token（达不到 1024 的门槛），
+        写进去的 2.5–4 万 token 永远不会被读。
+        """
+        setting = str(self.cfg("llm_prompt_cache", "smart") or "smart").strip().lower()
+        if setting in ("never", "off", "disable", "disabled", "no", "false", "0"):
+            return "off"
+        if setting in ("always", "on", "auto", "implicit", "yes", "true", "1"):
+            return "auto"
+        # smart（以及任何拼错的值）：回到「按调用语义决定」
+        return normalize_cache_mode(requested) if requested else "off"
 
     async def _call_chat_llm(
         self, prompt: str, *, umo: str = "", system_prompt: str = ""
@@ -9675,6 +9917,7 @@ class Dota2Plugin(Star):
         system_prompt: str = "",
         label: str = "",
         retries_override: int | None = None,
+        prompt_cache: str = "",
     ) -> str | None:
         """生成**报告 / 分析**用的大模型调用：专用 Key 优先，失败回退 AstrBot。
 
@@ -9703,6 +9946,9 @@ class Dota2Plugin(Star):
                 让「没出报告」的说明指向一个不重要的旁支调用。
             retries_override: 覆盖配置里的同通道重试次数。辅助调用传小值
                 （逐波核验传 1），避免某一波拖满 4 分钟才降级。
+            prompt_cache: 这次调用有没有「后面还会复用的长前缀」。传 ``auto``
+                表示有（当前只有两步生成的归因步 / 正文步）；留空表示没有，
+                默认不写缓存。最终取值还要过 :meth:`_report_cache_mode`。
 
         Returns:
             报告正文；失败或未启用时返回 None（并在日志里说明原因）。
@@ -9716,7 +9962,9 @@ class Dota2Plugin(Star):
         if not system_prompt:
             system_prompt = DEFAULT_SYSTEM_PROMPT
 
-        client = self._dedicated_client()
+        client = self._dedicated_client(
+            prompt_cache=self._report_cache_mode(prompt_cache)
+        )
         #: 日志前缀：主报告叫「分析正文」，辅助调用（逐波核验）用自己的名字。
         #: 只影响日志与错误归属，不影响调用本身。
         tag = label or "分析正文"
@@ -10207,7 +10455,7 @@ class Dota2Plugin(Star):
                 self._queue_pending(match_id, account_id, targets, focus_name)
                 queued += 1
 
-        # 这里故意**不**推进 last_match_id：它必须等到真正推送成功之后再落盘，
+        # 入队的比赛**不**推进 last_match_id：它必须等到真正推送成功之后再落盘，
         # 否则一旦重启、崩溃或队列丢弃，这些比赛就永久漏推了。
         if queued:
             logger.info(
@@ -10645,6 +10893,15 @@ class Dota2Plugin(Star):
             return set()
         targets = active
 
+        # ---- 活动模式：只报胜负，不分析、不带比赛编号 ----
+        #
+        # 分流放在取英雄常量之前：这条播报不用英雄名，也就不该为它多打
+        # 一次常量接口（活动模式经常是全新的一批英雄）。
+        if is_event_mode(match):
+            return await self._deliver_event(
+                item, match, targets, focus_ids, focus_names, abandoned
+            )
+
         # 短评只需要英雄名（把 hero_id 写成人话），不再拉道具与技能常量：
         # 那两次请求原先是为深度复盘准备的，短评用不上。
         try:
@@ -10712,29 +10969,11 @@ class Dota2Plugin(Star):
                 #  「图片正文」链路，v2.0.0 改成短评后已失效，保留仅供追溯。）
                 #
                 # 因此正文发送失败只记日志、不回退，绝不影响 delivered。
-                headline_ok = await self._send_to_session(umo, headline)
-                if not headline_ok:
-                    # bot 账号掉线时这里会一直失败。次数达到上限就放弃这个会话：
-                    # 把它记进 abandoned，_finish 会推进它的基线，
-                    # 下一轮不再重新发现这场比赛 —— 重试循环就此终止。
-                    count, hit_limit = self._bump_watch_failure(match_id, umo)
-                    if hit_limit:
-                        abandoned.add(umo)
-                        item["abandoned_umos"] = set(abandoned)
-                        logger.warning(
-                            f"[dota2] 向 {umo} 推送比赛 {match_id} 连续失败 "
-                            f"{count} 次（上限 {limit}），放弃该会话的这场推送"
-                            f"{self._last_error_tail(umo)}"
-                        )
-                    else:
-                        logger.warning(
-                            f"[dota2] 向 {umo} 推送比赛 {match_id} 的标题未送达"
-                            f"（第 {count}/{limit} 次），稍后重试"
-                        )
+                if not await self._push_watch_text(
+                    umo, match_id, headline, item, abandoned
+                ):
                     continue
 
-                # 送达即清零：偶发的一次失败不该累积成放弃
-                self._watch_failures.get(match_id, {}).pop(umo, None)
                 delivered.add(umo)
                 logger.info(f"[dota2] 比赛 {match_id} 的赛后短评已推送到 {umo}")
                 # 记进会话语境：用户紧接着问「详细分析这一盘」时靠它消歧，
@@ -10778,6 +11017,82 @@ class Dota2Plugin(Star):
                 logger.exception(f"[dota2] 向 {umo} 推送比赛 {match_id} 时出现预期外异常")
                 if umo in delivered:
                     await self._notify_body_failed(umo, match_id)
+        return delivered
+
+    async def _push_watch_text(
+        self,
+        umo: str,
+        match_id: int,
+        text: str,
+        item: dict,
+        abandoned: set[str],
+        *,
+        what: str = "标题",
+    ) -> bool:
+        """把一条推送文本发到某个会话，负责失败计数与「放弃」判定。
+
+        常规推送的标题、活动模式的胜负播报都走这里。两套重试逻辑一旦分叉，
+        必然出现「一种推送会无限重试、另一种一次失败就放弃」这种偏差。
+        """
+        limit = self._watch_deliver_limit()
+        if await self._send_to_session(umo, text):
+            # 送达即清零：偶发的一次失败不该累积成放弃
+            self._watch_failures.get(match_id, {}).pop(umo, None)
+            return True
+
+        # bot 账号掉线时这里会一直失败。次数达到上限就放弃这个会话：
+        # 把它记进 abandoned，_finish 会推进它的基线，
+        # 下一轮不再重新发现这场比赛 —— 重试循环就此终止。
+        count, hit_limit = self._bump_watch_failure(match_id, umo)
+        if hit_limit:
+            abandoned.add(umo)
+            item["abandoned_umos"] = set(abandoned)
+            logger.warning(
+                f"[dota2] 向 {umo} 推送比赛 {match_id} 连续失败 "
+                f"{count} 次（上限 {limit}），放弃该会话的这场推送"
+                f"{self._last_error_tail(umo)}"
+            )
+        else:
+            logger.warning(
+                f"[dota2] 向 {umo} 推送比赛 {match_id} 的{what}未送达"
+                f"（第 {count}/{limit} 次），稍后重试"
+            )
+        return False
+
+    async def _deliver_event(
+        self,
+        item: dict,
+        match: dict,
+        targets: list[dict],
+        focus_ids: list[int],
+        focus_names: dict[int, str],
+        abandoned: set[str],
+    ) -> set[str]:
+        """活动模式的监听播报：**只报胜负**。
+
+        用户口径（2026-12-03）：活动模式照样要收到一条，但不做战绩分析、
+        也不给录像编号 —— 后者是为了不让人顺手说一句「分析一下这场」，
+        等于把那份胡话报告又请回来。
+
+        因此这里刻意不碰大模型，也不写会话语境（``_nlu_remember_match``）、
+        不计入「每 N 场总结」：那些入口全都靠比赛编号回查录像，留一条编号
+        进去就等于给「分析活动模式」开了一道后门。
+        """
+        match_id = int(item["match_id"])
+        text = event_watch_text(match, focus_ids, focus_names)
+        delivered: set[str] = set()
+        for target in targets:
+            umo = str(target.get("umo") or "")
+            if not umo:
+                continue
+            if await self._push_watch_text(
+                umo, match_id, text, item, abandoned, what="活动模式播报"
+            ):
+                delivered.add(umo)
+                logger.info(
+                    f"[dota2] 比赛 {match_id} 是活动模式，"
+                    f"只推送胜负播报（不含比赛编号）到 {umo}"
+                )
         return delivered
 
     def _watch_comment_system_prompt(self) -> str:

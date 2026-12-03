@@ -47,6 +47,14 @@ GAME_MODES: dict[Any, str] = {
     24: "Mutation",
 }
 
+#: 活动模式的游戏模式编号（OpenDota / STRATZ 都是 ``19``，即 ``EVENT``）。
+#:
+#: 用户 2026-12-03 定的口径：活动模式**照常发一条监听播报，但只报胜负** ——
+#: 不分析战绩、不出现比赛编号。活动模式的英雄、地图、经济规则都被改过，
+#: K/D/A 与胜负还在，但任何「和常规局比」的分析都是胡话；不给编号则是为了
+#: 不让人顺手说一句「分析一下这场」，把胡话报告又请回来。
+EVENT_GAME_MODE = 19
+
 #: 大厅类型对照表（键放宽为 ``Any`` 的理由同 :data:`GAME_MODES`）。
 LOBBY_TYPES: dict[Any, str] = {
     -1: "Invalid",
@@ -601,6 +609,77 @@ def is_valid_game(match: dict, min_duration: int = 600) -> bool:
     except (TypeError, ValueError):
         return False
     return int(match.get("lobby_type") or 0) != -1
+
+
+def is_event_mode(match: dict) -> bool:
+    """是否是活动模式（``game_mode=19``）。见 :data:`EVENT_GAME_MODE`。
+
+    数据源给的 ``game_mode`` 可能是 ``int``、字符串，也可能字段不存在。
+    取不到时**不**判为活动模式 —— 宁可把一局活动模式当成常规局多分析一次，
+    也不要把正常比赛当成活动模式、只发一句胜负了事。
+    """
+    try:
+        return int(match.get("game_mode")) == EVENT_GAME_MODE  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def event_watch_text(
+    match: dict,
+    focus_account_ids: int | list[int] | tuple[int, ...] | None = None,
+    focus_names: dict[int, str] | None = None,
+) -> str:
+    """活动模式的监听播报：**只说胜负**。
+
+    刻意不出现的东西，每一样都是用户的要求（2026-12-03）：
+
+    * **比赛编号** —— 有了它，用户一句「分析一下这场」就会把活动模式的录像
+      喂进复盘链路，出来的还是胡话；
+    * **K/D/A、比分、时长** —— 活动模式的经济与战斗节奏和常规局没有可比性，
+      报数字只会招来「那这局算不算」这类没有答案的追问；
+    * **任何分析** —— 这条推送完全不经过模型。
+
+    第一行给胜负（多位焦点玩家逐个列），后面只留开赛时间与一句说明。
+    """
+    focus_ids = normalize_focus_ids(focus_account_ids)
+    by_account = {
+        int(p["account_id"]): p
+        for p in (match.get("players") or [])
+        if isinstance(p, dict) and p.get("account_id")
+    }
+    results: list[str] = []
+    for focus_id in focus_ids:
+        player = by_account.get(int(focus_id))
+        if player is None:
+            continue
+        display = (
+            (focus_names or {}).get(int(focus_id))
+            or player.get("name")
+            or player.get("personaname")
+            or f"账号{focus_id}"
+        )
+        # ``result_text`` 吃的是「该玩家视角的一行」，判定要靠 ``radiant_win``。
+        # 真实数据里选手行不带这个字段（它是整场的），这里补进去 —— 否则
+        # 三位一体的三级判定第一关就过不去，全被写成「胜负未知」。
+        probe = dict(player)
+        probe.setdefault("radiant_win", match.get("radiant_win"))
+        results.append(f"{display} {result_text(probe)}")
+    if not results:
+        radiant_win = match.get("radiant_win")
+        results.append(
+            "天辉阵营获胜"
+            if radiant_win is True
+            else ("夜魇阵营获胜" if radiant_win is False else "胜负未知")
+        )
+
+    ago = fmt_ago(match.get("start_time"))
+    when = fmt_timestamp(match.get("start_time"))
+    lines = [
+        "🎉 活动模式 · " + "、".join(results),
+        f"{when}（{ago}）" if ago else when,
+        "这局是 Dota2 的活动模式，玩法与常规对局不同，不做战绩分析。",
+    ]
+    return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------

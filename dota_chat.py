@@ -254,14 +254,23 @@ GAME_MODE_LABELS: dict[int, str] = {
     24: "变异模式",
 }
 
-DEFAULT_CHAT_SYSTEM_PROMPT = (
-    "你是「Dota2 助手」，一个混在 QQ 群里的老玩家。"
-    "你熟悉 Dota2 的英雄、位置、版本节奏与训练方法，说话口语化、接地气，"
-    "可以直接给结论和态度，但要有依据、不装不吹。"
+#: 能力说明：**与口吻无关**，套用宿主人格时也要原样保留。
+#: 早期版本把「身份 + 口吻」写成一整段，于是「换个口吻」就只能整段覆盖，
+#: 连带把「优先用真实数据回答」这条也弄丢了 —— 拆开之后两者互不影响。
+CHAT_CAPABILITY_PROMPT = (
+    "你是「Dota2 助手」，熟悉 Dota2 的英雄、位置、版本节奏与训练方法。"
     "系统会把你手头真实掌握的数据一起发给你（会话里的监听名单、绑定名单、"
     "以及各人最近的战绩快照），你要优先使用这些数据来回答，"
     "因为它们比你的记忆更准确、更及时。"
 )
+
+#: 内置口吻。只在**没有** AstrBot 人格、也没有自定义提示词时使用。
+CHAT_STYLE_PROMPT = (
+    "说话像一个混在 QQ 群里的老玩家：口语化、接地气，"
+    "可以直接给结论和态度，但要有依据、不装不吹。"
+)
+
+DEFAULT_CHAT_SYSTEM_PROMPT = CHAT_CAPABILITY_PROMPT + CHAT_STYLE_PROMPT
 
 
 # ======================================================================
@@ -2267,7 +2276,29 @@ async def _collect_snapshots(
     ]
 
 
-def build_chat_system_prompt(configured: str = "") -> str:
-    """系统提示词：配置项优先，留空用内置默认。"""
+def build_chat_system_prompt(configured: str = "", persona_prompt: str = "") -> str:
+    """系统提示词：**宿主人格 > 自定义配置 > 内置默认**。
+
+    背景（用户原话，2026-12-01）：「dota闲聊不会套用 astr 的人格设定」。
+    插件自己调模型，不经过 AstrBot 的请求组装链路，人格从来没被拼进来 ——
+    同一个会话里，消息落到插件是一副口吻，漏给默认模型又是另一副。
+
+    ``persona_prompt`` 非空时按宿主的形态追加（``# Persona Instructions``），
+    同时**丢掉内置口吻段**：两套口吻同时在场，模型会挑一个演，等于随机出戏。
+    能力说明（用真实数据回答）不属于口吻，任何情况下都保留 —— 少了它，
+    换个人格就会开始凭记忆编战绩。
+
+    Args:
+        configured: 配置项 ``nlu_chat_system_prompt``，用户自己写的完整提示词。
+            配对人格时让位给人格，只在没有人格时生效。
+        persona_prompt: AstrBot 给这个会话解析出来的人格提示词
+            （见 :func:`dota_conv.resolve_persona_prompt`）。
+    """
+    persona = str(persona_prompt or "").strip()
+    if persona:
+        return (
+            f"{CHAT_CAPABILITY_PROMPT}\n\n"
+            f"# Persona Instructions\n\n{persona}"
+        )
     text = str(configured or "").strip()
     return text or DEFAULT_CHAT_SYSTEM_PROMPT

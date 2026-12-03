@@ -56,7 +56,12 @@ TOPIC_SYSTEM = """你在判断一句话是不是在找 Dota2 助手。
    玩家水平、段位分数、补刀参战这些数据、赛事赛程。
 2. 口语和简称也算：玩家昵称（比如「钢板」）、「那把 / 这盘 / 打得好不好」
    这类说法，只要是说游戏里的局，就是 YES。
-3. 只有确实在说别的东西（漫画、天气、写代码、别的软件、纯打招呼）才 NO。
+3. 只有确实在说别的事情（漫画、天气、写代码、别的软件、纯打招呼）才 NO。
+   但**说这个助手自己**不算「别的软件」：它装了哪些插件、某个功能为什么
+   没触发、它记不记得前面聊的事 —— 这些都是在跟它说话，判 YES。
+4. 「本会话」那行如果在说这个助手刚刚一直在答话，而当前这句是接着聊
+   （追问、反驳、感慨、提起刚才说过的内容），那么即使句子里没有任何
+   Dota2 术语，也是 YES —— 那是同一场对话的延续，不是换了个话题。
 
 只输出 YES 或 NO，不要解释。"""
 
@@ -84,6 +89,8 @@ def build_user_prompt(
     *,
     prev_user: str = "",
     prev_bot: str = "",
+    recent_bot: tuple[str, ...] | list[str] = (),
+    session_note: str = "",
 ) -> str:
     """拼用户侧 prompt。
 
@@ -94,16 +101,28 @@ def build_user_prompt(
     Args:
         prev_user: 上一轮**用户说的话**（本插件处理的上一轮，不是群里上一条）。
         prev_bot: 上一轮的助手回复，会截断到 :data:`BOT_TURN_LIMIT`。
+            仅在没有 ``recent_bot`` 时使用（旧调用形态的兼容口子）。
+        recent_bot: 助手最近几条回复的开头，**由旧到新**。一条 80 字的回复
+            只说明上一句答了什么，连着三条才看得出「这是一场正在进行的
+            对话」—— 2026-12-01 那次「表情包插件」被判否就是这么漏的。
+            各截 60 字、最多三条，总量与原来一条 80 字基本持平。
+        session_note: 一句话的会话状态（「最近 15 分钟内助手刚回答过 6 轮」）。
+            约 20 字，却是最廉价的「你正身处一场对话」信号。
     """
     parts: list[str] = []
+    note = truncate(session_note, 60)
+    if note:
+        parts.append(f"本会话：{note}")
     prev_user = truncate(prev_user, 120)
-    prev_bot = truncate(prev_bot)
-    if prev_user or prev_bot:
+    bots = [truncate(line, 60) for line in recent_bot if str(line or "").strip()]
+    if not bots and prev_bot:
+        bots = [truncate(prev_bot)]
+    if prev_user or bots:
         parts.append("最近对话：")
         if prev_user:
             parts.append(f"用户：{prev_user}")
-        if prev_bot:
-            parts.append(f"助手：{prev_bot}")
+        for line in bots[-3:]:
+            parts.append(f"助手：{line}")
         parts.append("")
     parts.append(f"现在这句：{text}")
     parts.append("输出：")

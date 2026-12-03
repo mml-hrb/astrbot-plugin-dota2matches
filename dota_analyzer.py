@@ -2115,6 +2115,36 @@ def normalize_base_url(raw: str, provider_hint: str = "") -> str:
     return value.rstrip("/")
 
 
+#: 提示词缓存的三种态度。字段名 ``prompt_cache_options`` 只在 GPT-5.6 及之后的
+#: 模型家族上存在 —— 更早的模型收到它会直接 400（Azure 文档原话：包含这些参数
+#: 的请求会返回 400 错误）。所以这里必须能退，见 :meth:`OpenAICompatibleClient.chat`。
+#:
+#: * ``auto``：什么都不发，交给服务商默认（= 隐式缓存，前缀够长就写）；
+#: * ``off``：发 ``{"mode": "explicit"}`` 且**不放断点** —— 官方口径是
+#:   「请求将不会使用提示词缓存，也不会创建缓存写入」，等价于彻底关掉；
+#: * ``on``：显式模式 + 断点。本插件没有可复用的长前缀需要精确定位，
+#:   暂时不用，留着是为了让配置项有出口。
+PROMPT_CACHE_MODES = ("auto", "off", "on")
+
+
+def normalize_cache_mode(value: Any) -> str:
+    """把配置 / 参数里的缓存策略收敛到 :data:`PROMPT_CACHE_MODES`。
+
+    认不出来一律当 ``auto``：宁可多花 25% 的写入费，也不要因为拼错一个词
+    就让整篇战报 400。
+    """
+    text = str(value or "").strip().lower()
+    for name in PROMPT_CACHE_MODES:
+        if text == name:
+            return name
+    # 配置里常见的口语写法，顺手认掉
+    if text in ("disable", "disabled", "no", "false", "0", "explicit"):
+        return "off"
+    if text in ("enable", "enabled", "yes", "true", "1", "implicit"):
+        return "auto"
+    return "auto"
+
+
 class OpenAICompatibleClient:
     """极简的 OpenAI 兼容 ``/chat/completions`` 客户端。
 
@@ -2134,6 +2164,7 @@ class OpenAICompatibleClient:
         provider_hint: str = "",
         proxy: str = "",
         extra_headers: dict[str, str] | None = None,
+        prompt_cache: str = "auto",
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.base_url = normalize_base_url(base_url, provider_hint)
@@ -2144,6 +2175,9 @@ class OpenAICompatibleClient:
         self.first_token_timeout = max(1.0, float(first_token_timeout))
         self.proxy = (proxy or "").strip()
         self.extra_headers = dict(extra_headers or {})
+        #: 提示词缓存策略，取值见 :data:`PROMPT_CACHE_MODES`。
+        #: 请求发出去之前会被 :meth:`_apply_cache_options` 读一次。
+        self.prompt_cache = normalize_cache_mode(prompt_cache)
 
     @property
     def endpoint(self) -> str:
@@ -2171,6 +2205,9 @@ class OpenAICompatibleClient:
         这两个参数都是「老模型能收、新模型报错」，而插件没有能力预知对面是哪一代。
         与其在参数名和取值范围上押宝，不如一个都不发，交给服务商默认值 ——
         这也是官方 SDK 在不指定这些参数时的行为。
+
+        缓存策略是唯一的例外：它**只往「少花钱」的方向偏**，而且带自动降级
+        （见 :meth:`chat`）。理由见 :data:`PROMPT_CACHE_MODES`。
         """
         payload: dict[str, Any] = {
             "model": self.model,
@@ -2180,7 +2217,28 @@ class OpenAICompatibleClient:
             ],
             "stream": bool(stream),
         }
+        self._apply_cache_options(payload)
         return payload
+
+    def _apply_cache_options(self, payload: dict) -> None:
+        """按 :attr:`prompt_cache` 往请求体里塞（或**不**塞）缓存控制参数。
+
+        为什么是「不塞」而不是塞一个「关闭」：``auto`` 模式必须做到**逐字节**
+        与旧版本一致（不发这个字段），否则老模型会因为多了一个不认识的顶层
+        参数直接 400 —— 那是把「省 20% 的钱」换成「整篇战报拿不到」。
+
+        2026-12-01 实测（中转后面就是官方端点，gpt-6.2-astra）::
+
+            不传          → cache_write_tokens 3862 / prompt 3865   (写满，1.25 倍)
+            explicit 无断点 → cache_write_tokens 0                    (确实不写)
+            重复第一次内容 → cached_tokens 3862                       (隐式缓存能命中)
+
+        也就是说：``off`` 不是「大致不写」，是真的归零。
+        """
+        if self.prompt_cache == "off":
+            payload["prompt_cache_options"] = {"mode": "explicit"}
+        # "auto" / "on"：什么都不加。隐式缓存本来就是默认行为，
+        # 显式断点要求把 content 改成块数组，本插件没有那样的长前缀要定位。
 
     def _headers(self, accept: str) -> dict[str, str]:
         """组装请求头。``accept`` 区分普通 JSON 与 SSE 两种读法。"""
@@ -2558,7 +2616,42 @@ class OpenAICompatibleClient:
             user_prompt,
             stream=True,
         )
-        return await asyncio.to_thread(self._stream_sync, payload)
+        try:
+            return await asyncio.to_thread(self._stream_sync, payload)
+        except LLMRequestError as e:
+            if not self._cache_param_rejected(e):
+                raise
+            # 对面不认识 prompt_cache_options（GPT-5.6 之前的模型会直接 400）。
+            # 这条路径的代价只是一次额外的往返，换回来的是一整篇战报 ——
+            # 跟当初 temperature / max_tokens 那个坑同一个教训：新参数永远
+            # 要有退路，否则「省 20% 的钱」会变成「什么都拿不到」。
+            logger.warning(
+                f"[dota2] {self.endpoint} 不接受缓存控制参数，"
+                f"本次起改为不发送：{e}"
+            )
+            self.prompt_cache = "auto"
+            payload = self.build_payload(
+                system_prompt,
+                user_prompt,
+                stream=True,
+            )
+            return await asyncio.to_thread(self._stream_sync, payload)
+
+    @staticmethod
+    def _cache_param_rejected(exc: Exception) -> bool:
+        """这条错误是不是「对面不认 ``prompt_cache_options``」。
+
+        只在**同时**出现参数名和 400/不支持类措辞时才认 —— 只凭 400 就
+        自动降级，会把「提示词太长」这类真问题误判成参数不兼容，然后带着
+        同样的错误再发一次，白等一轮。
+        """
+        text = str(exc).lower()
+        if "prompt_cache" not in text:
+            return False
+        return any(
+            token in text
+            for token in ("400", "invalid", "unrecognized", "unsupported", "unknown")
+        )
 
     # ------------------------------------------------------------------
     # 工具调用（Function Calling）通道
@@ -2591,6 +2684,7 @@ class OpenAICompatibleClient:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
+        self._apply_cache_options(payload)
         return payload
 
     @staticmethod
