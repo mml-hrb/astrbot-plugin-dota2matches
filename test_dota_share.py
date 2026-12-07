@@ -1,7 +1,6 @@
 """回放托管的离线测试：只碰临时目录，不联网、不写宿主。"""
 
 import os
-import re
 import tempfile
 import time
 import unittest

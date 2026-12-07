@@ -95,6 +95,7 @@ try:  # 插件目录被作为包加载时的相对导入
     )
     from .dota_format import (
         BENCHMARK_ENABLED,
+        event_watch_text,
         fmt_ago,
         fmt_duration,
         format_hero_meta_board,
@@ -102,7 +103,6 @@ try:  # 插件目录被作为包加载时的相对导入
         format_match_list,
         format_player_profile,
         format_summary_block,
-        event_watch_text,
         hero_meta_rows,
         hname,
         is_event_mode,
@@ -170,6 +170,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     )
     from dota_format import (  # type: ignore[no-redef]
         BENCHMARK_ENABLED,
+        event_watch_text,
         fmt_ago,
         fmt_duration,
         format_hero_meta_board,
@@ -177,7 +178,6 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
         format_match_list,
         format_player_profile,
         format_summary_block,
-        event_watch_text,
         hero_meta_rows,
         hname,
         is_event_mode,
