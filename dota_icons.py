@@ -145,7 +145,7 @@ def _one(inf: str, url: str, cache_dir: str | None, timeout: float) -> tuple[str
         blob = _download(url, timeout)
         if blob is None:
             return inf, ""
-        if path:
+        if path and cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
             _write_cached(path, blob)
     return inf, "data:image/png;base64," + base64.b64encode(blob).decode("ascii")

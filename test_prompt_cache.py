@@ -30,8 +30,8 @@ class _QuietLogger:
         pass
 
 
-_astrbot_api.logger = _QuietLogger()
-_astrbot.api = _astrbot_api
+setattr(_astrbot_api, "logger", _QuietLogger())
+setattr(_astrbot, "api", _astrbot_api)
 sys.modules.setdefault("astrbot", _astrbot)
 sys.modules.setdefault("astrbot.api", _astrbot_api)
 

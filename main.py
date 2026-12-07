@@ -2679,7 +2679,7 @@ class Dota2Plugin(Star):
             client = getattr(self, "_opendota_client", None)
             # 按 SOURCE_KIND 认身份而不是 isinstance —— 与数据源组合层的口径一致，
             # 打桩/包装类同样能声明自己是哪一端。
-            if getattr(client, "SOURCE_KIND", "") == "opendota":
+            if client is not None and getattr(client, "SOURCE_KIND", "") == "opendota":
                 try:
                     # recentMatches 固定最多 20 场（OpenDota 硬上限），
                     # 对「看看有没有新比赛」来说绰绰有余。

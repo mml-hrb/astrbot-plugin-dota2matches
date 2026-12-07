@@ -17,21 +17,25 @@ try:
     import httpx  # noqa: F401
 except ModuleNotFoundError:
     _stub_httpx = types.ModuleType("httpx")
-    _stub_httpx.Timeout = lambda *a, **k: None
-    _stub_httpx.AsyncClient = object
+    setattr(_stub_httpx, "Timeout", lambda *a, **k: None)
+    setattr(_stub_httpx, "AsyncClient", object)
     sys.modules["httpx"] = _stub_httpx
 
 try:
     import astrbot.api  # noqa: F401
 except ModuleNotFoundError:
     _api = types.ModuleType("astrbot.api")
-    _api.logger = types.SimpleNamespace(
-        info=lambda *a, **k: None,
-        warning=lambda *a, **k: None,
-        error=lambda *a, **k: None,
+    setattr(
+        _api,
+        "logger",
+        types.SimpleNamespace(
+            info=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
     )
     _root = types.ModuleType("astrbot")
-    _root.api = _api
+    setattr(_root, "api", _api)
     sys.modules["astrbot"] = _root
     sys.modules["astrbot.api"] = _api
 

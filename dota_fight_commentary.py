@@ -10,7 +10,7 @@ from collections import defaultdict
 def evidence(data: dict, combat: list, t0: float, t1: float, norm, label) -> dict:
     heroes = data['heroes']
     names = {h['slug']: h['n'] for h in heroes}
-    events = []
+    events: list[list] = []
     protected = ('black_king_bar', 'lotus', 'eul', 'cyclone', 'wind_waker', 'disruption', 'shallow_grave', 'false_promise', 'ghost_state', 'aeon_disk', 'dismember', 'berserkers_call', 'nether_swap_damage_reduction')
     active = {}
     for t, e in combat:
