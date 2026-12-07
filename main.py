@@ -17,10 +17,11 @@ import inspect
 import json
 import os
 import re
+import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, NamedTuple, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -44,6 +45,7 @@ except Exception:  # noqa: BLE001
 
 try:  # 插件目录被作为包加载时的相对导入
     from . import (
+        dota_cache,
         dota_chat,
         dota_conv,
         dota_cron,
@@ -118,6 +120,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import dota_cache  # type: ignore[no-redef]
     import dota_chat  # type: ignore[no-redef]
     import dota_conv  # type: ignore[no-redef]
     import dota_cron  # type: ignore[no-redef]
@@ -490,6 +493,12 @@ REPORT_FOCUS_TTL = 2 * 3600
 
 #: 焦点记忆最多留多少场。长时间不重启时防止这张表无限长。
 REPORT_FOCUS_LIMIT = 24
+
+#: 录像解析产物回收的节流间隔（秒）。
+#:
+#: 判据是「哪个目录多大、多久没动」，分钟级内不会变；而每次完整解析都会
+#: 触发一次回收，连着复盘五六场时反复扫目录纯属白费。一小时一次足够。
+CACHE_PRUNE_INTERVAL = 3600
 
 #: 看到这些开头的消息一律跳过：那是别的插件 / 本插件的指令，不该被截胡。
 NLU_SKIP_PREFIXES = ("/", "／", "!", "！", "#", "。", "~", "～")
@@ -1067,6 +1076,7 @@ class Dota2Plugin(Star):
         super().__init__(context)
         self.config = config if config is not None else {}
         self.data_dir = self._resolve_data_dir()
+        self._attach_bundled_deps()
         self.store = DotaStore(self.data_dir)
         self.store.load()
         #: **分析任务台账**（见 :mod:`dota_jobs`）：用户在几分钟的等待里
@@ -1265,6 +1275,12 @@ class Dota2Plugin(Star):
         #: 录像深挖的后台任务：``{key: task}``。与「等待解析」分开两张表，
         #: 因为它们的并发约束不同 —— 等待解析受信号量限制，录像解析受队列限制。
         self._replay_tasks: dict[str, asyncio.Task] = {}
+        #: 上一次回收录像解析产物的时间戳（见 :meth:`_prune_replay_cache`）。
+        #: 启动时清一次，之后每次完整解析完成再触发，节流 :data:`CACHE_PRUNE_INTERVAL`。
+        self._cache_pruned_at = 0.0
+        #: 回收任务句柄。留引用的理由与别处一致：任务还在跑时被 GC 掉，
+        #: 日志里会出现一句「Task was destroyed but it is pending」，看着像故障。
+        self._cache_prune_task: asyncio.Task | None = None
         #: 上一份战报的焦点，按 ``(umo, match_id)`` 记 —— ``/d2 团战`` 没点名时沿用它。
         #:
         #: 为什么不直接回落「本会话绑定」：**第一步可能是手动指定的**。
@@ -1305,6 +1321,10 @@ class Dota2Plugin(Star):
         # 接管既有定时任务。**放在这里而不是 on_astrbot_loaded**：
         # 热重载只重跑 __init__，不会再触发启动钩子（原因见该方法注释）。
         self._start_schedule_adopt()
+        # 回收上一次运行攒下的录像解析产物。云端机器常常几周不重启，
+        # 但启动这一次回收是「一定会跑到」的兜底 —— 解析后的触发依赖用户
+        # 真的去复盘，光靠它，一个只看不解析的时段就没人清。
+        self._start_cache_prune()
 
     # ==================================================================
     # 催解析 + 等解析（后台任务）
@@ -2463,6 +2483,30 @@ class Dota2Plugin(Star):
             fallback = Path(__file__).resolve().parent / "data"
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
+
+    def _attach_bundled_deps(self) -> None:
+        """把插件数据目录下的 ``pydeps/`` 加进 ``sys.path``（存在才加）。
+
+        为什么需要：录像解压依赖 ``zstandard``，而 AstrBot 的容器**只有
+        ``data/`` 是挂载卷**。用 ``pip install`` 装进 ``/usr/local`` 的包，
+        容器一重建就没了 —— 2026-12-01 重建容器之后，录像解析静默坏掉，
+        一直坏到 12-04 才被发现：症状不是报错，而是「解析怎么老失败」。
+
+        所以这里认一个**跟着数据走**的目录：装到
+        ``plugin_data/astrbot_plugin_dota2/pydeps/`` 的依赖，重建容器后仍在。
+        装法（在容器里执行）：
+
+            pip install --target /AstrBot/data/plugin_data/astrbot_plugin_dota2/pydeps zstandard
+
+        只加路径、不自动安装：联网装包这种事不该在插件启动时悄悄发生。
+        """
+        deps = self.data_dir / "pydeps"
+        if not deps.is_dir():
+            return
+        path = str(deps)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+            logger.debug(f"[dota2] 已挂载插件自带依赖目录：{path}")
 
     # ==================================================================
     # 数据源组装（主 STRATZ + 后备 OpenDota，自动降级）
@@ -6430,6 +6474,101 @@ class Dota2Plugin(Star):
         raw = str(self.cfg("replay_engine_dir", "") or "").strip()
         return raw or dota_replay.DEFAULT_ENGINE_DIR
 
+    # ==================================================================
+    # 录像解析产物的磁盘回收
+    # ==================================================================
+    def _start_cache_prune(self) -> None:
+        """启动时回收一次（后台跑，别拖慢插件加载）。
+
+        ``force=True``：启动这一刻 ``_cache_pruned_at`` 还是 0，节流本来也不会
+        拦，但显式写出来是为了让「启动必定清一次」成为一条读得懂的规定，
+        而不是依赖字段初值的巧合。
+        """
+        if not self.cfg("replay_cache_enabled", True):
+            return
+        self._cache_prune_task = asyncio.create_task(
+            self._prune_replay_cache(force=True)
+        )
+
+    async def _prune_replay_cache(
+        self,
+        protect: Iterable[int | str] = (),
+        *,
+        force: bool = False,
+    ) -> None:
+        """按配置回收 ``replays/<match_id>`` 里的解析产物。
+
+        为什么要有这个东西：每场解析留下的产物 7–31 MB，代码里**故意**保留
+        （同一场再分析别的波次不用重下 37 MB 录像），但没人删。实测半个月
+        攒了 25 场 186 MB，而云端盘 40 GB、还被别的插件占掉 7.5 GB。
+
+        删掉的东西都能重建 —— 用户再点一次复盘就重新解析。**引擎本体与解析
+        脚本一个都不碰**（边界见 :mod:`dota_cache`）。
+
+        Args:
+            protect: 正在被读的场次，即使超期也不删。
+            force: 跳过一小时节流。启动时用。
+
+        回收失败只记 warning：磁盘清不干净是「以后可能满」，绝不该变成
+        「这次复盘失败」。
+        """
+        if not self.cfg("replay_cache_enabled", True):
+            return
+        now = time.time()
+        if not force and now - self._cache_pruned_at < CACHE_PRUNE_INTERVAL:
+            return
+        self._cache_pruned_at = now
+
+        try:
+            keep_days = float(
+                self.cfg("replay_cache_keep_days", dota_cache.DEFAULT_KEEP_DAYS)
+            )
+        except (TypeError, ValueError):
+            keep_days = dota_cache.DEFAULT_KEEP_DAYS
+        try:
+            max_mb = int(
+                self.cfg("replay_cache_max_mb", dota_cache.DEFAULT_MAX_MB)
+            )
+        except (TypeError, ValueError):
+            max_mb = dota_cache.DEFAULT_MAX_MB
+
+        try:
+            # 目录扫描 + rmtree 是同步 IO，几百 MB 的删除会卡住事件循环 ——
+            # 而事件循环卡住等于整个机器人在这一秒不回消息。
+            result = await asyncio.to_thread(
+                dota_cache.prune_replay_cache,
+                self._replay_engine_dir(),
+                keep_days=keep_days,
+                max_bytes=max_mb * 1024 * 1024,
+                protect=protect,
+            )
+        except Exception as e:  # noqa: BLE001 - 清理失败不许影响复盘
+            logger.warning(f"[dota2] 录像缓存回收失败（不影响使用）：{e}")
+            return
+
+        # 只有真删了东西才记 info：这条一天最多出现几次，出现就说明盘上
+        # 确实有东西被清掉，值得留一份账。没删就降成 debug，免得刷屏。
+        line = f"[dota2] 录像缓存回收：{result.describe()}"
+        if result.removed or result.stray_removed:
+            logger.info(line)
+        else:
+            logger.debug(line)
+
+    def _schedule_cache_prune(self, match_id: int | str) -> None:
+        """解析完成后排一次回收；已有任务在跑就不重复排。
+
+        正在跑的那一轮不追加保护集也没关系：这次刚产出的目录 ``mtime``
+        是现在，按天数与按体积都是**最后才会被选中**的那个，等下一轮节流
+        到期再清它也来得及。
+        """
+        if not self.cfg("replay_cache_enabled", True):
+            return
+        if self._cache_prune_task is not None and not self._cache_prune_task.done():
+            return
+        self._cache_prune_task = asyncio.create_task(
+            self._prune_replay_cache(protect={match_id})
+        )
+
     def _replay_runtime(self) -> dota_replay.RuntimeStatus:
         """检测录像解析环境，缺失时给出可直接照做的安装提示。"""
         return dota_replay.check_runtime(
@@ -7918,6 +8057,10 @@ class Dota2Plugin(Star):
             with open(marker, "w", encoding="utf-8") as fh:
                 fh.write(want_version)
             logger.info(f"[dota2] 比赛 {match_id} 录像解析完成（{workdir}）")
+            # 顺带回收旧产物：连续复盘时正是盘涨得最快的时候，等启动那次
+            # 回收太迟（云端机器常常几周不重启）。protect 掉这一场 ——
+            # 下面几行还要读它，删了等于白解析。
+            self._schedule_cache_prune(match_id)
 
         combat = dota_replay_parse._read_combat(combat_path)
         hp_series = dota_replay_parse._read_hp(hp_path)

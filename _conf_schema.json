@@ -447,6 +447,24 @@
     "default": "",
     "hint": "留空则依次尝试：引擎目录下的 jre/bin/java、系统 PATH 里的 java。需要 Java 21 或更高。"
   },
+  "replay_cache_enabled": {
+    "description": "自动回收录像解析产物",
+    "type": "bool",
+    "default": true,
+    "hint": "每复盘一场，引擎的 replays/<比赛ID>/ 会留下 7–31 MB 的解析数据（故意保留：同一场再分析别的波次不用重下录像）。这个开关会按下面的天数和体积上限把它们清掉。删掉的只是缓存，再点一次复盘会自动重解析；解析引擎本体与脚本不碰。"
+  },
+  "replay_cache_keep_days": {
+    "description": "录像解析产物保留天数",
+    "type": "int",
+    "default": 14,
+    "hint": "超过这么多天的解析产物会被清掉。Valve 那边录像一般只留两周，产物再久意义不大。填 0 表示不按天数清理。"
+  },
+  "replay_cache_max_mb": {
+    "description": "录像解析产物体积上限（MB）",
+    "type": "int",
+    "default": 1024,
+    "hint": "即使都在保留期内，总占用超过这个数也从最老的开始清，防止一天复盘几十场把盘塞满。1000 MB 大约能放 40–80 场。填 0 表示不限体积。"
+  },
   "watch_enabled": {
     "description": "启用比赛监听",
     "type": "bool",
