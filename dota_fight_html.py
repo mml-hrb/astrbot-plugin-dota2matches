@@ -2176,7 +2176,11 @@ def build(
         pack = commentary_module.evidence(data, combat, t0, t1, norm_npc, spell_cn)
         if evidence_out is not None:
             evidence_out.update(pack)
-        data["commentary"] = commentary or commentary_module.fallback(pack)
+        # 兜底解说与传入的解说都要过一遍：解说里带的是事件**下标**，
+        # 前端要的是「时间 + 施法者 + 技能名」，这一步负责翻译（见 attach_highlights）。
+        data["commentary"] = commentary_module.attach_highlights(
+            commentary or commentary_module.fallback(pack), pack
+        )
 
     tpl = os.path.join(HERE, "fight_assets", "fight_tpl.html")
     with open(tpl, encoding="utf-8") as fh:

@@ -7905,8 +7905,15 @@ class Dota2Plugin(Star):
                 dota_fight_commentary.prompt(evidence, context), umo=umo,
                 system_prompt="你是Dota2录像解说编辑。严格依照提供的录像证据输出指定JSON，不套整场战报格式。",
             )
-            commentary = dota_fight_commentary.parse(raw, float(evidence["duration"]))
+            commentary = dota_fight_commentary.parse(
+                raw, float(evidence["duration"]),
+                int(evidence.get("event_count") or 0),
+            )
             if commentary is not None:
+                # cues 里的 ev 是**事件下标**；前端要的是能对上特效的
+                # 「时间 + 施法者 + 技能名」，翻译在这一步做 —— events 只在
+                # evidence 里，不塞进 HTML（几百行 JSON 白白撑大文件）。
+                dota_fight_commentary.attach_highlights(commentary, evidence)
                 await asyncio.to_thread(dota_fight_html.attach_commentary, out_path, commentary)
             else:
                 logger.warning("[dota2] 团战解说未返回有效结构，保留录像事件摘要")

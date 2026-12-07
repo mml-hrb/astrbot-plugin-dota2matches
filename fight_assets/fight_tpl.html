@@ -761,13 +761,20 @@ function fxShape(fx) {
 function drawSpellLabels(i) {
   const w = cv.clientWidth, h = cv.clientHeight, mobile = w < 560;
   const candidates = [];
+  // 聚焦态下标签只留给被留下的动作：其余技能连名字都不出现。
+  // 否则「特效压暗了、旁边还飘着五个标签」，比不压暗更乱。
+  const skillHl = hlState.skills;
+  const dimming = hlState.dimming;
   for (const fx of SPELL_FX) {
     const info = FX_INFO.get(fx), age = cur - fx.t;
-    const life = info.major || info.control ? 2.2 : 1.45;
+    const focus = dimming && isHighlighted(fx, skillHl);
+    if (dimming && !focus) continue;
+    const life = focus ? HL_HOLD + 0.6 : (info.major || info.control ? 2.2 : 1.45);
     if (age < 0 || age > life) continue;
     const cp = heroSX(SLUG_OF[fx.c], fi(Math.max(0, fx.t)));
     if (!cp || cp[0] < 0 || cp[0] > w || cp[1] < 0 || cp[1] > h) continue;
-    candidates.push({ fx, info, cp, age, life, priority: info.major ? 3 : info.control ? 2 : 1 });
+    candidates.push({ fx, info, cp, age, life, focus,
+      priority: focus ? 4 : info.major ? 3 : info.control ? 2 : 1 });
   }
   candidates.sort((a, b) => b.priority - a.priority || b.fx.t - a.fx.t);
   const boxes = [], used = new Set(), AP = avatarPx();
@@ -872,9 +879,17 @@ function drawFxLayer(i, air) {
     g.clip('evenodd');
   }
 
+  // 聚焦态：只有「技能类」高亮才压暗别的。全是死亡高亮时不压 ——
+  // 那只会得到一片黑，而画面上并没有一个「就是要看它」的技能。
+  const skillHl = hlState.skills;
+  const dimming = hlState.dimming;
+
   for (const fx of list) {
     g.setLineDash([]);
     if (isAirForm(fx.f) !== air) continue;
+    const focus = dimming && isHighlighted(fx, skillHl);
+    // 每轮重新赋值：下面分支里有很多 continue，靠循环入口复位比逐处复位可靠。
+    g.globalAlpha = dimming && !focus ? dimAlpha(fx, skillHl) : 1;
 
     const life = fxLife(fx);
     const age = cur - fx.t;
@@ -902,6 +917,11 @@ function drawFxLayer(i, air) {
       const a = (1 - age / 0.20) * fade;
       blob(cp[0], cp[1], U * (0.22 + 0.55 * a), rgbB, 0.55 * a);
     }
+
+    // ⚠️ 聚焦标记**不在这里画**：这一层为了不糊住头像，把所有活着的头像
+    // 用 clip('evenodd') 挖成了洞，而聚焦环正好画在施法者身上 —— 会被
+    // 挖成一圈碎片。统一挪到 drawHighlightLayer（restore 之后）。
+
 
     // -----------------------------------------------------------------
     // 普攻：细、短、暗。45 个普攻要是和技能一样亮，画面就废了。
@@ -1268,12 +1288,16 @@ function drawFxLayer(i, air) {
     }
   }
 
+  g.globalAlpha = 1;
   if (air) g.restore();     // 退出「挖洞」的 clip
   g.restore();              // 退出 lighter 混合
 
   // 伤害飘字单独一层：要压在所有特效之上，且必须用普通混合（白字才白），
   // 也不能被头像挖洞 —— 数字被挖掉一截比不显示更糟。
-  if (air) drawDmgLayer(i);
+  if (air) {
+    drawDmgLayer(i);
+    drawHighlightLayer(i);
+  }
 }
 
 /**
@@ -1453,6 +1477,7 @@ function hex2rgb(h) {
 }
 
 function draw() {
+  refreshHl();
   const w = cv.clientWidth, h = cv.clientHeight;
   if (follow) {
     const box = liveBox(cur);
@@ -1903,10 +1928,175 @@ const commentText = value => typeof value === 'string' ? value.trim() : '';
 const cues = (commentary && Array.isArray(commentary.cues) ? commentary.cues : [])
   .filter(c => c && typeof c.t === 'number' && Number.isFinite(c.t))
   .map(c => ({ t: Math.max(0, Math.min(DUR, c.t)),
-    title: commentText(c.title), text: commentText(c.text) }))
+    title: commentText(c.title), text: commentText(c.text),
+    // ev：这条解说所指的动作（高亮用）。Python 侧已把下标翻成 highlights，
+    // 这里只留 id 用来做「解说还在讲 → 保持聚焦」的关联。
+    ev: Array.isArray(c.ev) ? c.ev.filter(v => Number.isInteger(v)) : [] }))
   .sort((a, b) => a.t - b.t);
 const cueButtons = [];
 let activeCue = -2, conclusionEnded = null;
+
+// =====================================================================
+// 决定性动作聚焦
+// =====================================================================
+// 模型在每条解说里标出它所指的动作（ev → 事件下标），Python 侧翻成
+// {id, t, k, a, n}：时间、类别、施法者、技能名（与 fx.n 同源）。
+//
+// 为什么是「压暗别人」而不是「点亮它」：整层是 'lighter' 加色混合，
+// 再往上加亮度很快就推到纯白，亮的那几个反而糊成一团。把其余压到
+// 两成，被留下的几个自然就跳出来了。
+const HIGHLIGHTS = (commentary && Array.isArray(commentary.highlights)
+  ? commentary.highlights : [])
+  .filter(h => h && typeof h.t === 'number' && Number.isFinite(h.t));
+const HL_LEAD = 0.35;   // 提前一点点开始压暗：硬切会像画面闪了一下
+const HL_HOLD = 3.2;    // 动作之后留多久：够看清一次换血，又不至于糊住下一波
+const HL_DIM = 0.32;    // 非关键特效的透明度。0.18 实测太狠 —— 技能整体消失，
+                        // 观众连「当时场上还有人在打」都看不出来，只剩解说标签在飘。
+const HL_GAP = 0.6;     // 时间差在这个范围内才算「同一个动作」
+
+/** 英雄中文名 -> slug（死亡高亮要按名字找位置，只有名字没有下标） */
+const SLUG_BY_NAME = {};
+H.forEach(m => { if (m && m.n) SLUG_BY_NAME[m.n] = m.slug; });
+
+/**
+ * 此刻该聚焦哪些动作；没有就返回 null（= 一切照常，不压暗任何东西）。
+ *
+ * 两条来源取并集：
+ *  1. 动作发生在 `cur` 前后 —— 动作一出现就聚焦，不等解说词追上来；
+ *  2. 当前这条解说引用的动作 —— 模型写的时间常比动作晚一两秒，
+ *     只按时间窗口算会在解说讲到一半时把画面放开。
+ */
+function activeHighlights() {
+  if (!HIGHLIGHTS.length) return null;
+  const out = [];
+  for (const h of HIGHLIGHTS) {
+    if (cur >= h.t - HL_LEAD && cur <= h.t + HL_HOLD) out.push(h);
+  }
+  const cue = cues[activeCue];
+  // 窗口别放开太长：最后一条解说会一直「激活」到回放结束，
+  // 不设上限的话最后一个动作会被钉在画面上直到播完。
+  if (cue && cue.ev.length && cur - cue.t <= HL_HOLD + 6) {
+    for (const h of HIGHLIGHTS) {
+      if (cue.ev.includes(h.id) && !out.includes(h)) out.push(h);
+    }
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * 这个特效是不是本次要留下的。
+ * 技能名对不上就**不算** —— 同一个位置同一秒常有别的技能，
+ * 只按时间认会把「顺手放的一个」也留成主角。名字缺失（模型没给 skill
+ * 名的死亡事件）不参与匹配，由 drawHighlightLayer 单独画。
+ */
+function isHighlighted(fx, list) {
+  for (const h of list) {
+    if (Math.abs(fx.t - h.t) > HL_GAP) continue;
+    if (h.n && fx.n && h.n !== fx.n) continue;
+    if (h.n && !fx.n) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 每帧算一次聚焦状态，供三层共用（特效层 / 标签层 / 死亡环）。
+ *
+ * 为什么要有 `dimming` 这层判断：模型给的技能名若和录像里的对不上
+ * （写错、或者引的是「阵亡」这种没有技能名的事件），照压不误就会得到
+ * 「全场压暗、却一个主角都没有」—— 比不压暗更难看。所以**必须至少
+ * 有一个特效真能对上**，才允许进入压暗模式。
+ */
+let hlState = { list: null, skills: null, dimming: false };
+
+function refreshHl() {
+  const list = activeHighlights();
+  // 判据是「有没有技能名」，**不是事件类型**。
+  // 死亡事件在第 5 列存的是击杀它的那个技能（「秘法闪电」），它完全能
+  // 对上特效、也该当主角；早先按 `k !== '死亡'` 过滤，会把「某某被一发
+  // 技能打死」这类最关键的解说整条踢出聚焦，剩下的若只有物品（灵魂之瓮、
+  // 显影之尘），又恰好匹配不到特效，dimming 就判成 false —— 画面完全不压，
+  // 看起来跟没做聚焦一样。
+  const skills = list ? list.filter(h => h.n) : null;
+  let dimming = false;
+  if (skills && skills.length) {
+    for (const fx of (D.fx || [])) {
+      if (isHighlighted(fx, skills)) { dimming = true; break; }
+    }
+  }
+  hlState = { list, skills, dimming };
+  return hlState;
+}
+
+/**
+ * 压暗到什么程度。
+ *
+ * 一刀切到 HL_DIM 会把「同一波操作里的配套动作」也抹掉 —— 决定性动作
+ * 旁边紧跟着的那发控制、那口奶，本来就该属于同一个画面。所以：
+ *   · 就是它本身 → 1
+ *   · 同一个人、两秒内放的其他技能 → 留六成（看得出「这人接着干了什么」）
+ *   · 其余 → HL_DIM
+ */
+function dimAlpha(fx, skills) {
+  const hero = H[fx.c];
+  const who = hero ? hero.n : '';
+  let sameCaster = false;
+  for (const h of skills) {
+    const d = Math.abs(fx.t - h.t);
+    if (d <= HL_GAP && (!h.n || !fx.n || h.n === fx.n)) return 1;
+    if (d <= 2.0 && who && h.a === who) sameCaster = true;
+  }
+  return sameCaster ? 0.62 : HL_DIM;
+}
+
+/** 死亡/聚焦标记：单独一层画在特效与头像之上，避开 air 层的挖洞裁剪。 */
+function drawHighlightLayer(i) {
+  const hl = hlState.list;
+  if (!hl) return;
+  const U = fxU();
+  for (const h of hl) {
+    const dead = h.k === '死亡';
+    const slug = SLUG_BY_NAME[dead ? (h.v || h.a) : h.a];
+    if (!slug) continue;
+    const at = heroSX(slug, fi(Math.max(0, h.t)));
+    if (!at) continue;
+    const age = cur - h.t;
+    if (age < -HL_LEAD || age > HL_HOLD) continue;
+    g.save();
+    g.globalCompositeOperation = 'lighter';
+    if (dead) {
+      const k = Math.min(1, Math.max(0, age) / 1.1);
+      const a = (1 - k) * 0.85;
+      if (a > 0) {
+        glowPath(() => {
+          g.beginPath();
+          g.arc(at[0], at[1], U * (1.55 - 0.95 * k), 0, Math.PI * 2);
+        }, '255,96,86', Math.max(1.6, U * 0.05), a);
+        // 中心十字：一眼能定位「人倒在哪」，环本身只表示「看这里」
+        g.strokeStyle = 'rgba(255,150,140,' + (a * 0.9) + ')';
+        g.lineWidth = Math.max(1.2, U * 0.03);
+        const arm = U * 0.34;
+        g.beginPath();
+        g.moveTo(at[0] - arm, at[1]); g.lineTo(at[0] + arm, at[1]);
+        g.moveTo(at[0], at[1] - arm); g.lineTo(at[0], at[1] + arm);
+        g.stroke();
+      }
+    } else {
+      // 被留下的技能：别人压暗之后，它还得「跳出来」—— 只压暗不加亮的话，
+      // 观众的感受是「画面忽然变暗」，而不是「看这里」。颜色沿用技能自己的
+      // 色系（按名字回查特效表），不改形态、不盖住技能本身。
+      const ph = 0.5 + 0.5 * Math.sin(Math.max(0, age) * 5.5);
+      const src = SPELL_FX.find(f => f.n === h.n && Math.abs(f.t - h.t) < HL_GAP);
+      const rgb = hex2rgb(hueOf(src ? src.h : 'phys')[1]);
+      blob(at[0], at[1], U * (0.80 + 0.25 * ph), rgb, 0.22);
+      glowPath(() => {
+        g.beginPath();
+        g.arc(at[0], at[1], U * (1.00 + 0.16 * ph), 0, Math.PI * 2);
+      }, rgb, Math.max(1.2, U * 0.022), 0.45);
+    }
+    g.restore();
+  }
+}
 
 function initCommentary() {
   $('#commentaryStatus').textContent = !commentary ? '无解说'
@@ -1975,6 +2165,18 @@ function syncCommentary() {
     if (cueButtons[index]) {
       cueButtons[index].classList.add('now');
       cueButtons[index].setAttribute('aria-current', 'true');
+      // 列表只有 320px 高，9~14 条必然溢出：不把它滚进视野，
+      // 「正在讲哪一句」就只剩顶部那一行标题，列表里看不到自己，
+      // 观感上像解说没跟着回放走。
+      // 不用 scrollIntoView —— 它可能连带滚动整个文档；这里直接按
+      // 两者的可视矩形差修正容器滚动量，只动列表本身。
+      const list = $('#commentaryList');
+      if (list) {
+        const lr = list.getBoundingClientRect();
+        const br = cueButtons[index].getBoundingClientRect();
+        if (br.top < lr.top) list.scrollTop -= (lr.top - br.top) + 6;
+        else if (br.bottom > lr.bottom) list.scrollTop += (br.bottom - lr.bottom) + 6;
+      }
     }
   }
   const ended = cur >= DUR;
