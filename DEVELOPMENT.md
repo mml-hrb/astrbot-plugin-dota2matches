@@ -2896,6 +2896,9 @@ STRATZ 的 `match` 与 OpenDota 的 `/matches/{id}` 不是「字段多少」的�
 | `parse_max_concurrent` | 3 | 同时等待解析的场次上限，超出后退化为「直接用基础数据出报告」 |
 | `replay_engine_dir` | 空 | 录像解析引擎目录，留空用 `data/work/dota-replay`（该目录在宿主机挂载点上，容器重建不丢）。目录里要有 `classes/`（导出器）与 `lib/`（Clarity 等 jar） |
 | `replay_java_path` | 空 | Java 可执行文件路径，留空依次试「引擎目录下 `jre/bin/java` → PATH 里的 `java`」。需要 **Java 21+**，跑不起来会归类成「版本或架构不匹配」。`/d2 团战 环境` 的输出就是 `dota_replay.check_runtime()` 的报告 |
+| `replay_cache_enabled` | 开 | 自动回收 `replays/<match_id>/`。见下文「录像解析产物的磁盘回收」 |
+| `replay_cache_keep_days` | 14 | 解析产物保留天数；`0` 关闭天数判据 |
+| `replay_cache_max_mb` | 1024 | 解析产物总体积上限（MB）；`0` 关闭体积判据 |
 | ~~`parse_force_reparse`~~ | — | **已删除**（2026-10-14，审查报告 4.4 死配置）。它从上线起**没有任何代码引用**：用户在 WebUI 能开关，但开关完全无效。评估过「接上」而不是删：按它自己的文案（「已解析也再催一次」）接线，只会让已解析的比赛**多等一个轮询周期**（`wait_for_parse` 先提交再轮询，而轮询第一眼就看到 `parsed`）并白烧一次 10 倍额度的催解析 —— 因为 OpenDota 侧「已经解析完」的比赛再催一次**不会产出新东西**。让一个开关看起来有用、实际只会变慢，比没有这个开关更糟，所以删掉 |
 | `watch_enabled` | true | 是否启用后台监听 |
 | `watch_use_stratz` | true | 轮询走 STRATZ token（额度按 token，10,000 次/天），不占 OpenDota 的出口 IP 额度。没配 Key 时自动回落主数据源 |
@@ -3420,6 +3423,77 @@ python export_kb.py --dry-run  # 只统计
 
 整局报告里团战只能一句话带过，所以补了一条「点名某一波、自己解析录像」的路：
 `/d2 团战 <比赛ID> <第N波> [焦点玩家]`，或自然语言经由 `analyze_teamfight` 工具。
+
+### 录像解析产物的磁盘回收（2026-12-04）
+
+`replays/<match_id>/` 里的东西是**故意留着**的：同一场再挑另一波时不用重下
+37 MB 录像、不用再跑一遍 JVM。但代码里从来没删过，于是它只增不减 ——
+线上实测半个月攒了 25 场 **186 MB**，而云端盘 40 GB 还被别的插件占掉 7.5 GB。
+攒满之后的表现不是「一条看得懂的错误」，是**解析莫名其妙失败**。
+
+清理在 `dota_cache.prune_replay_cache()`，两条判据一起用：
+
+| 判据 | 默认 | 作用 |
+|---|---|---|
+| `keep_days` | 14 天 | 超过就删。Valve 的录像本身也只留两周 |
+| `max_bytes` | 1024 MB | 即使都在期内，超了从**最老**的开始删 |
+
+单靠天数拦不住「一天复盘二十场」，单靠体积又会让半年前的产物一直留着 ——
+两条都要。任一判据填 `0` 即关闭。
+
+**边界（都是刻意的）**：
+
+- 只认 `replays/` 下**纯数字命名**的子目录。`__pycache__`、`assets` 这类一律跳过
+  —— 用「是不是数字」当闸门，比列黑名单更不容易漏；
+- `protect` 里的场次即使超期也不删：解析线程可能正开着里面的 `combat.jsonl`；
+- 引擎根目录只删白名单文件名（`m.dem` / `m.dem.bz2` / `combat.jsonl` / `hp.csv` …），
+  `classes/`、`lib/`、`jre/`、`dota_replay.py` 一个都不碰。那些散落文件是解析
+  中断的残留（实测根目录躺着一份 37 MB 的 `m.dem`，11-05 留下的）；
+- 跑在 `asyncio.to_thread` 里：几百 MB 的 `rmtree` 会卡住事件循环，而事件循环
+  卡住等于整个机器人在这一秒不回消息；
+- 任何异常只记 warning。盘清不干净是「以后可能满」，不该变成「这次复盘失败」。
+
+触发点两个，缺一不可：**插件启动**（几周不重启的机器只能靠它）、
+**每次完整解析之后**（光看不解析的时段没人清）。后者节流一小时
+（`CACHE_PRUNE_INTERVAL`）—— 判据是「目录多大、多久没动」，分钟级内不会变。
+
+日志一行说清账：
+
+```
+[dota2] 录像缓存回收：扫描 25 场，删除 16 场（已释放 186.2 MB），保留 9 场 / 64.1 MB，清掉根目录残留 6 个
+```
+
+#### ⚠️ 依赖别装进 `/usr/local`：容器重建就没了
+
+`unpack_replay()` 依赖 `zstandard` —— Valve 的 `.dem.bz2` 后缀写的是 bz2，
+**实际是 zstd 流**，没有它解不开。
+
+2026-12-01 用镜像重建容器之后，先前 `pip install` 进 `/usr/local/lib/...` 的
+`zstandard` 随旧容器一起没了。症状极其隐蔽：**不报错、不告警**，只是每一次
+解析都在解压那步失败，用户看到的是「复盘怎么老失败」。一直到 12-04 查磁盘
+才发现——最近一次成功解析停在 12-01 14:36，而 12-03 那场只留下一个 15 MB 的
+`m.dem.bz2`（`download_replay` 成功、`unpack_replay` 抛异常，`os.remove(packed)`
+在解压之后所以没执行 —— 这个残留反过来成了证据）。
+
+现在两层兜底：
+
+1. **持久副本**：装到 `plugin_data/astrbot_plugin_dota2/pydeps/`（`data/` 是挂载卷）：
+   ```bash
+   docker exec astrbot pip install --target /AstrBot/data/plugin_data/astrbot_plugin_dota2/pydeps \
+       -i https://pypi.tuna.tsinghua.edu.cn/simple zstandard
+   ```
+2. **启动时挂路径**：`main._attach_bundled_deps()` 把该目录插进 `sys.path`。
+   只加路径，**不自动联网装包** —— 那种事不该在插件启动时悄悄发生。
+
+自查命令（应为 `True`、问题为空）：
+
+```bash
+docker exec astrbot python -c "
+import sys; sys.path.insert(0,'/AstrBot/data/plugins/astrbot_plugin_dota2')
+import dota_replay
+st = dota_replay.check_runtime(engine_dir=dota_replay.DEFAULT_ENGINE_DIR, keyword='/d2')
+print(st.ok, st.problems)"
+```
 
 ### 录像地址从哪来（2026-11-11：Steam 官方 → OpenDota 的两级兜底）
 
@@ -4165,6 +4239,57 @@ workflow 里已写成 `token: ${{ secrets.SYNC_TOKEN || github.token }}` —— 
 `main._render_fight_html()` 使用独立系统提示调用现有报告模型，传入焦点账号对应的中文英雄名，不套整场两步归因格式。模型返回分段 `cues` 和 `conclusion`，经结构与时间范围校验后写回 HTML。模型失败或结构异常时，回放照常交付，明确显示事实摘要而不是伪造 AI 点评。
 
 模板同步播放、跳转和循环进度，解说点击可定位，结论常驻显示。技能名和施法来源采用中文标签，目标不明时只画来源提示；图上范围属于示意而非精确命中判定。所有模型文本用 `textContent` 渲染，内嵌 JSON 转义脚本闭合字符。
+
+### 技能图标（`dota_icons`）
+
+标签左侧那枚图标走这条链：`fx["i"]`（战斗日志 `inf` 原样保留）→ `icon_url()` 拼 CDN 地址 → `fetch_icons()` 下载并落盘缓存 → 内联进 `DATA.icons` → 前端 `ICON` Map。
+
+三个决定，都是踩过之后定的：
+
+- **索引必须用实体名，不能用中文名。** `spell_cn()` 走的是插件自己的译名表，和 Valve 的官方本地化是两套：`rubick_fade_bolt` 在插件里叫「衰退之光」，官方叫「弱化能流」。拿中文名反查，实测 35 个技能里只有 17 个能对上。所以 `fx` 里额外存了 `i` 字段。
+- **内联，不写外链。** 回放是要发给别人看的单文件，底图和头像都是 base64，图标走外链就成了「断网少一块」。代价是首次要等下载。
+- **必须配磁盘缓存。** CDN 单张 1~3 秒（TLS 握手占大头），一场去重三十来个，不缓存的话每次都要十几秒。缓存放 `plugin_data/astrbot_plugin_dota2/icon_cache/`，**不能放录像目录** —— 那里会被 `dota_cache.prune_replay_cache` 连带清掉，等于每次重下。
+
+取不到图标的条目不会进 `data.icons`，前端 `iconReady()` 检查失败就退回纯文字标签，不塞占位图。`fetch_icons()` 里所有异常都吞掉只记 warning：图标是装饰，不该让一份能看的回放渲染失败。
+
+离线回归：`python -m unittest test_dota_icons -v`（20 条，全部打桩，不联网）。
+
+### 回放托管（`dota_share`）
+
+回放生成后除了发文件，还会另存一份到 AstrBot dashboard 的静态目录，返回一条可点链接。选这个落点不是随手定的：
+
+- **服务器上没有 nginx**，80/443 也不在安全组里，唯一对外可达的 HTTP 是 dashboard（6185）。
+- **dashboard 的静态资源不鉴权**：`/assets/*.js` 匿名可取，不存在的路径直接 404（没有 SPA fallback）。插件自己注册的 `/api/plug/` 反而要走登录态，用不了。
+- 于是「往 `dist/` 写文件」成了零成本方案：不用装服务、不用开端口、不用改安全组。
+
+落地要点：
+
+- 目录用 `astrbot.__file__` 推导（`<包>/dashboard/dist`），不写死路径；找不到就返回 `None`，调用方退回只发文件。
+- 文件名 `d2r-<12位随机>.html`，**不带比赛 ID** —— 带 ID 就等于可枚举。`_NAME_RE` 同时是清理的白名单。
+- 公网前缀：配置优先；留空则先问云厂商元数据（`100.100.100.200`，快且不走公网），再退回 ipify。都失败就放弃 —— **宁可只发文件，也不发一个点不开的链接**。
+- 用 `copyfile` 不用 `copy2`：新文件的 mtime 必须是发布时刻，否则源文件的旧时间会让它刚发出去就被清理掉。
+- 清理每次发布时顺手跑：只删 `d2r-*.html` 且超过 TTL 的**普通文件**，别人的文件、同名目录、其它扩展名一概不碰。
+
+明确接受的代价：文件在容器可写层（不是挂载卷），**AstrBot 升级或重建容器会丢**，旧链接失效。回放本来就是看完即弃，但不要用它做长期存档。
+
+离线回归：`python -m unittest test_dota_share -v`（19 条，全部临时目录 + 打桩，不联网、不写宿主）。
+
+### 决定性动作聚焦（`ev` → 压暗其余）
+
+一波团十来个技能同时放，光看特效分不出这波靠什么赢。所以让模型在每条解说里标出它讲的是哪几个动作，播到那段就把**其余特效压暗**（不是把主角调亮：整层是 `lighter` 加色混合，再往亮推很快糊成一片白）。
+
+链路：`evidence()` 给每条事件加稳定下标（第 0 列）→ 提示词要求 cue 输出 `ev: [下标...]`（1–3 个）→ `parse()` 校验越界/非数字/重复（**只丢 ev，不丢整条解说**）→ `attach_highlights()` 翻成 `{id, t, k, a, v, n}`（`n` 与 `fx.n` 同源，都用 `spell_cn`）→ 前端 `refreshHl()` 每帧算一次 `hlState`。
+
+视觉三档（`dimAlpha`）：被点名的 1.0 并加同色呼吸环；同一人 2 秒内接着放的 0.62（那发跟进的控制属于同一次操作）；其余 `HL_DIM`=0.32。阵亡按 `k === '死亡'` 在死者身上画红环加十字，环画在挖洞裁剪之外，否则会被头像切成碎片。
+
+两个判据容易写错，都踩过：
+
+- **「谁是主角」看有没有技能名，不看事件类型。** 死亡事件的技能列存的是**击杀它的那个技能**（「秘法闪电」），它完全能对上特效。早先按 `k !== '死亡'` 过滤，结果「某某被一发技能打死」这类最关键的解说整条被踢出聚焦；剩下的若只有物品（灵魂之瓮、显影之尘）又恰好匹配不到特效，`dimming` 直接判 false，画面完全不动 —— 表面看是「聚焦没生效」，根因在筛选条件。
+- **`dimming` 必须至少有一个特效真能对上才成立。** 模型写错技能名、或只引了没有技能名的动作时，照压不误会得到「全场压暗、一个主角都没有」。宁可不高亮。
+
+兜底解说（`fallback`）也带 `ev`，保证 AI 掉线时是同一套观感。解说列表 `#commentaryList` 只有 320px 高，当前条变化时要手动修正容器 `scrollTop`（不用 `scrollIntoView`，它会连带滚动整个文档）。
+
+离线回归：`python -m unittest test_fight_commentary -v`。
 
 离线回归可执行 `python -m unittest test_fight_commentary -v`。实际模型仍可能误读动作意义，结构校验不代表内容经过人工审核；预览样例若经过人工修订，应单独标注，不能冒充全自动输出。
 
