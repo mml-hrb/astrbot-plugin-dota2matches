@@ -64,6 +64,7 @@ try:  # 插件目录被作为包加载时的相对导入
         dota_replay_parse,
         dota_router,
         dota_schedule,
+        dota_share,
         dota_steam,
         dota_tools,
         dota_zh,
@@ -139,6 +140,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     import dota_replay_parse  # type: ignore[no-redef]
     import dota_router  # type: ignore[no-redef]
     import dota_schedule  # type: ignore[no-redef]
+    import dota_share  # type: ignore[no-redef]
     import dota_steam  # type: ignore[no-redef]  # noqa: F401
     import dota_tools  # type: ignore[no-redef]
     import dota_zh  # type: ignore[no-redef]
@@ -7927,11 +7929,45 @@ class Dota2Plugin(Star):
             f"[dota2] 团战回放已生成：{out_path}（{info['size'] / 1024:.0f} KB，"
             f"{info['fx']} 特效，头像 {info['avatar']}）"
         )
-        if await self._send_file(umo, out_path, f"{label} 回放.html"):
+        # 文件与链接是两种用法：文件适合存下来慢慢看/转发，链接适合手机点开
+        # 就看（1.6 MB 的 HTML 在群里下载再找「用浏览器打开」很折腾）。
+        # 顺序是先发文件，再接一句链接 —— 反过来的话，文件的缩略卡片会压在
+        # 链接下面，手机上要滑。
+        sent = await self._send_file(umo, out_path, f"{label} 回放.html")
+        link = await asyncio.to_thread(self._publish_replay, out_path)
+        if link:
+            await self._send_to_session(umo, f"🔗 也可以直接在线看：\n{link}")
+        if sent:
             return out_path, ""
-        # 文件发不出去（平台不支持 / 超限）时**不要把路径当成功返回**，
-        # 否则任务台账会记「已发出」，而用户什么都没收到。
+        if link:
+            # 文件没发出去（平台不支持 / 超限），但链接点得开，就算送到了。
+            return out_path, ""
+        # 两者都没有，**别把路径当成功返回**，否则任务台账会记「已发出」，
+        # 而用户什么都没收到。
         return None, "回放文件没能发出去（平台可能不支持文件消息，或文件超限）"
+
+    def _publish_replay(self, path: str) -> str:
+        """把回放挂到 AstrBot dashboard 的静态目录，返回可点链接（失败返回空串）。
+
+        为什么要借 dashboard 的 6185：这台机器没有 nginx，80/443 也不在
+        安全组里，唯一的公网 HTTP 入口就是它，而它的静态资源是匿名可取的
+        （见 :mod:`dota_share` 开头）。**任何一步不成立都只记日志**：
+        链接是附加品，不该让一份已经渲染好的回放因此算失败。
+        """
+        if not self.cfg("replay_share_enabled", True):
+            return ""
+        try:
+            link = dota_share.publish(
+                path,
+                base_url=str(self.cfg("replay_share_base_url", "") or ""),
+                ttl_hours=float(
+                    self.cfg("replay_share_ttl_hours", dota_share.DEFAULT_TTL_HOURS)
+                ),
+            )
+        except Exception as e:  # noqa: BLE001 - 托管失败不能连累回放交付
+            logger.warning(f"[dota2] 回放托管失败：{e}")
+            return ""
+        return link or ""
 
     async def _build_replay_block(
         self,
