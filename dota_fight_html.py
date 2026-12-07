@@ -1659,6 +1659,7 @@ def build(
     commentary=None,
     evidence_out=None,
     match_clock_offset=0.0,
+    icon_cache_dir=None,
 ):
     """把一场比赛的一个时间窗渲染成单文件 HTML，返回统计信息。
 
@@ -2030,6 +2031,10 @@ def build(
                 "f": form,
                 "h": hue,
                 "n": spell_cn(x["inf"]),
+                # 原始实体名：前端靠它去查官方技能图标。
+                # 中文名不能当键 —— 手工表和官方本地化是两套译名
+                # （fade_bolt 这里叫「衰退之光」，官方叫「弱化能流」）。
+                "i": x["inf"],
                 "d": dur,
                 "r": len(x["tgts"]),
             }
@@ -2079,6 +2084,7 @@ def build(
                 "f": form,
                 "h": hue,
                 "n": spell_cn(inf),
+                "i": inf,
                 "d": 0.9 if form in ("aoe", "aura", "line", "cone") else 0,
                 "r": 1 if tgt in idx else 0,
             }
@@ -2168,6 +2174,19 @@ def build(
         "avatars": assets["avatars"],
     }
 
+    # 技能图标：只取本场真正出现的技能，取不到的就不出现在 icons 里，
+    # 前端按「没有图标」继续画文字标签。
+    #
+    # 内联而不是外链：回放经常是发给别人看的单文件，断了网不该少一块。
+    # 代价是首次要等下载（CDN 单张 1~3 秒），所以必须配磁盘缓存 ——
+    # 同一批技能下过一次就落盘，之后只剩 base64 编码的毫秒级开销。
+    try:
+        from . import dota_icons as icons_module
+    except ImportError:
+        import dota_icons as icons_module
+    icon_sources = [f.get("i") for f in fx if f.get("k") == "sk"]
+    data["icons"] = icons_module.fetch_icons(icon_sources, icon_cache_dir)
+
     if evidence_out is not None or commentary is not None:
         try:
             from . import dota_fight_commentary as commentary_module
@@ -2206,6 +2225,7 @@ def build(
         "kills": len(kills),
         "mods": len(mods),
         "fx": len(fx),
+        "icons": len(data["icons"]),
         "frames": nf,
         "avatar": f"{len(assets['avatars'])}/{len(heroes)}",
         "has_map": bool(assets["map"]),

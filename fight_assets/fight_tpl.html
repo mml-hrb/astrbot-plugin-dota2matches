@@ -228,6 +228,14 @@ for (const [slug, uri] of Object.entries(D.avatars || {})) {
   const im = new Image(); im.src = uri; AV[slug] = im;
 }
 
+// 技能图标（官方 128px PNG，内联）。按实体名索引 —— 不能用中文名，
+// 插件的译名表和官方本地化是两套。
+const ICON = {};
+for (const [inf, uri] of Object.entries(D.icons || {})) {
+  const im = new Image(); im.src = uri; ICON[inf] = im;
+}
+const iconReady = im => !!(im && im.complete && im.naturalWidth);
+
 // =====================================================================
 // 视口：世界坐标 <-> 屏幕像素
 // =====================================================================
@@ -758,6 +766,9 @@ function fxShape(fx) {
 }
 
 /** 普通混合的独立标签层：限量、避让英雄/其他标签，保持文字清楚。 */
+// 标签框里技能图标的边长与内边距（px）
+const ICON_PX = 30, ICON_GAP = 5;
+
 function drawSpellLabels(i) {
   const w = cv.clientWidth, h = cv.clientHeight, mobile = w < 560;
   const candidates = [];
@@ -796,7 +807,12 @@ function drawSpellLabels(i) {
     const title = (info.major ? '大招 · ' : info.control ? '控制 · ' : '') + info.name;
     const detail = hero.n + ' · ' + fxShape(fx);
     g.font = '600 ' + (mobile ? 11 : 12) + 'px sans-serif';
-    const bw = Math.min(w - 12, mobile ? 184 : 240, Math.max(g.measureText(title).width, g.measureText(detail).width) + 20);
+    // 技能图标占一格。有图标时整框加宽、文字右移 —— 挤在一起会把标题压成省略号，
+    // 那比不放图标更糟（「大招 · 衰…」）。
+    const icon = ICON[fx.i], withIcon = iconReady(icon);
+    const iconPad = withIcon ? ICON_PX + ICON_GAP + 2 : 0;
+    const bw = Math.min(w - 12, (mobile ? 184 : 240) + iconPad,
+      Math.max(g.measureText(title).width, g.measureText(detail).width) + 20 + iconPad);
     const bh = 39;
     let box = null;
     for (const [ox, oy] of [[AP * 0.7, -AP * 0.5 - bh - 8], [AP * 0.7, AP * 0.5 + 12], [-bw - AP * 0.7, -AP * 0.5 - bh - 8], [-bw - AP * 0.7, AP * 0.5 + 12], [-bw / 2, -AP * 0.5 - bh * 2 - 12]]) {
@@ -819,14 +835,21 @@ function drawSpellLabels(i) {
     g.strokeStyle = info.major ? '#efc76d' : info.control ? '#bba2fa' : team;
     g.lineWidth = info.major ? 1.6 : 1; g.stroke();
     g.fillStyle = team; g.fillRect(box.x + 1, box.y + 6, 3, bh - 12);
+    if (withIcon) {
+      const ix = box.x + 7, iy = box.y + (bh - ICON_PX) / 2;
+      g.drawImage(icon, ix, iy, ICON_PX, ICON_PX);
+      // 浅色图标压深底会糊成一团，加一圈淡边把轮廓拉出来
+      g.strokeStyle = 'rgba(255,255,255,.26)'; g.lineWidth = 1;
+      g.strokeRect(ix + 0.5, iy + 0.5, ICON_PX - 1, ICON_PX - 1);
+    }
     g.save();
-    g.beginPath(); g.rect(box.x + 9, box.y, bw - 16, bh); g.clip();
+    g.beginPath(); g.rect(box.x + 9 + iconPad, box.y, bw - 16 - iconPad, bh); g.clip();
     g.fillStyle = info.major ? '#ffe3a1' : info.control ? '#e0d2ff' : '#edf4ff';
     g.font = '600 ' + (mobile ? 11 : 12) + 'px sans-serif';
-    const fitText = text => { let s = text; while (s.length > 1 && g.measureText(s + '…').width > bw - 20) s = s.slice(0, -1); return s === text ? text : s + '…'; };
-    g.fillText(fitText(title), box.x + 10, box.y + 13);
+    const fitText = text => { let s = text; while (s.length > 1 && g.measureText(s + '…').width > bw - 20 - iconPad) s = s.slice(0, -1); return s === text ? text : s + '…'; };
+    g.fillText(fitText(title), box.x + 10 + iconPad, box.y + 13);
     g.fillStyle = team; g.font = '10px sans-serif';
-    g.fillText(fitText(detail), box.x + 10, box.y + 28);
+    g.fillText(fitText(detail), box.x + 10 + iconPad, box.y + 28);
     g.restore();
   }
   g.restore();

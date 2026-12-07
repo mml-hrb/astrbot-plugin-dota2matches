@@ -7883,6 +7883,9 @@ class Dota2Plugin(Star):
                 out_path,
                 evidence_out=evidence,
                 match_clock_offset=c2m,
+                # 技能图标缓存进 plugin_data：它跨场复用，放进 replays 会被
+                # 录像回收连带清掉，下次又得重新下（那要多等十几秒）。
+                icon_cache_dir=str(self._resolve_data_dir() / "icon_cache"),
             )
         except Exception as e:  # noqa: BLE001 - 渲染失败要能回话，不能抛给事件循环
             logger.exception(f"[dota2] 团战回放渲染失败：{e}")
