@@ -216,27 +216,60 @@ PENDING_TICK_SECONDS = 30
 WATCH_AUTO_MIN_INTERVAL = 120
 WATCH_AUTO_MAX_INTERVAL = 3600
 
-#: 一天留给「轮询」的请求预算。
+#: 各「发现源」一天能给轮询用多少次。必须按**它自己的计量维度**算，不能混：
 #:
-#: OpenDota 无 Key 的额度是 3000 次/天、60 次/分钟（按 IP，且现在要更高额度
-#: 得绑卡付费）。这里只花 60% —— 剩下一千多次要留给人主动查战绩、赛后短评、
-#: 以及解析申请（``POST /request`` 按 10 倍计费）。
+#: - ``opendota``：无 Key 时 3000 次/天、按出口 IP，而且**被 429 拒掉的请求照样扣**。
+#:   同一台机器上还有主动查战绩、赛后短评、解析申请（``POST /request`` 按 10 倍计费）。
+#: - ``stratz``：按 token 计 1 万次/天，跟同 IP 的其它消费者毫无关系。
+#: - ``steam``：Valve 的 WebAPI 按 key 计，量级在 10 万次/天，而轮询几乎是它
+#:   唯一的消费者 —— 所以这一档可以把间隔压到下限 120 秒，不必跟着 OpenDota 省。
 #:
-#: 之所以按「天」而不是「分钟」来算：实测 6 位监听者每分钟才 1.2 次请求，
-#: 只占分钟额度的 2%，却被 429 打得很难看 —— 分钟配额是被同 IP 的其它消费者
-#: 占着的，我们控制不了。能控制的只有自己一天花多少，别把天额度吃干净。
-WATCH_DAILY_REQUEST_BUDGET = 1800
+#: 换成别的源时不该逼用户再改一次预算：``watch_daily_budget`` 留空（0）即
+#: 「按当前源自动」，见 :func:`_watch_budget_for`。
+WATCH_SOURCE_CAPACITY = {"opendota": 3000, "stratz": 10000, "steam": 100000}
 
-#: 用户能把上面的预算调到多高。封顶在额度的 80%（3000 × 0.8）——
-#: 再往上就一定会撞天额度，那等于让主动查战绩、赛后短评、解析申请（按 10 倍
-#: 计费）全都拿不到额度。允许调高是因为有人就是想让监听更勤，但不允许调到
-#: 「把别的功能饿死」的地步。
-WATCH_DAILY_REQUEST_CAP = 2400
+#: 自动模式下最多花掉源容量的几成。OpenDota 那档只花六成 —— 剩下一千多次要留
+#: 给主动查询、短评和解析申请。Steam 那档同样花六成也远超实际需要（6 人 120 秒
+#: 一轮，一天才 4320 次），只是没必要为它单独写一套比例。
+WATCH_AUTO_BUDGET_RATIO = 0.6
+
+#: 手动配置的上限：不论填多少，都不许超过该源容量的八成。允许调高是因为有人
+#: 就是想让监听更勤；不允许调到「把别的功能饿死」的地步。
+WATCH_MANUAL_BUDGET_RATIO = 0.8
 
 #: OpenDota 无 Key 的每日额度。只用来在「人数太多」时区分严重程度：
-#: 撞上限后日消耗 2400 次只是把留给主动查询的余量吃掉了，4800 次才是真的
+#: 撞上限后日消耗还在额度内只是把留给主动查询的余量吃掉了，超出额度才是真的
 #: 会被限流 —— 两种情况的建议完全不同，日志里不该混成一句话。
 OPENDOTA_DAILY_QUOTA = 3000
+
+
+def _watch_budget_for(choice: str, configured: int) -> int:
+    """这一档发现源一天能用多少次轮询预算。
+
+    ``configured <= 0`` 表示「按当前源自动」，也是默认值 —— 于是同一份配置在
+    发现源换成 Steam 时会自动变宽松，不需要用户为换源再改一次预算。
+
+    手动填了正数时以用户为准，但封顶在源容量的八成（OpenDota 档即旧的 2400）。
+    """
+    capacity = WATCH_SOURCE_CAPACITY.get(
+        choice, WATCH_SOURCE_CAPACITY["opendota"]
+    )
+    if configured and configured > 0:
+        cap = int(capacity * WATCH_MANUAL_BUDGET_RATIO)
+        return max(120, min(int(configured), cap))
+    return max(120, int(capacity * WATCH_AUTO_BUDGET_RATIO))
+
+
+def _watch_cap_exceeded(cap: int, current: int) -> bool:
+    """单会话的监听数量是否已经撞到上限。
+
+    ``cap <= 0`` 表示**不限**，也是默认值。以前默认限 5 个，理由是「每场新比赛
+    都要一次大模型调用」；但真会把功能用坏的只有数据源额度，而那一块已经交给
+    ``watch_daily_budget`` / ``watch_discover_source`` 两项配置自己管：人数一多，
+    轮询间隔会按人数自动拉长（见 ``_watch_poll_plan``），撞满 3600 秒时日志里
+    会如实报出来。再叠一层人为上限，只是多一道没人记得的墙。
+    """
+    return cap > 0 and current >= cap
 
 #: 监听推送时，最多为几位焦点玩家附带「近期战绩」上下文。
 #: 同一局里被监听的玩家越多，这几段统计就会把提示词撑得越长，因此设上限。
@@ -2563,22 +2596,18 @@ class Dota2Plugin(Star):
         return "STRATZ" if self._data_source_choice() == "stratz" else "OpenDota"
 
     def _watch_source(self):
-        """**轮询**用哪个数据源。
+        """「发现新比赛」失败时**回退**用哪一端。
 
-        这和「主数据源」不是一回事。主数据源决定复盘、战绩、英雄数据这些
-        用户发起的查询走哪边；轮询只是「看看被监听的几个人有没有新比赛」，
-        却是唯一会把额度吃穿的功能 —— 它一天要发上千次请求，而用户一天
-        查不了几次。
+        正常路径是 OpenDota 的比赛历史（见 :meth:`_discover_matches`），
+        这里只管它不可用时的兜底。这和「主数据源」也不是一回事：主数据源
+        决定复盘、战绩、英雄数据这些用户发起的查询走哪边。
 
-        优先 STRATZ 的理由是**计量维度不同**：
+        回退优先 STRATZ 的理由是**计量维度不同**：
 
         - OpenDota 免费层无 key，额度按**出口 IP** 算，3000 次/天，且**被
           429 拒掉的请求同样扣额度**；
         - STRATZ 默认 token 免费，额度按 **token** 算，10,000 次/天，
           和其他人共用 IP 毫无影响。
-
-        把轮询挪到 STRATZ 之后，OpenDota 只剩「发现新比赛后拉详情」和
-        「申请解析」，一天几十次，免费额度绰绰有余。
 
         STRATZ 没填 Key 时回落到主数据源，行为与改动前完全一致。
         """
@@ -2588,6 +2617,93 @@ class Dota2Plugin(Star):
         if client is not None and bool(getattr(client, "configured", False)):
             return client
         return self.api
+
+    def _discover_source_choice(self) -> str:
+        """「发现」环节走哪个源：``auto`` / ``opendota`` / ``steam`` / ``stratz``。"""
+        raw = str(self.cfg("watch_discover_source", "auto") or "").strip().lower()
+        return raw if raw in ("auto", "opendota", "steam", "stratz") else "auto"
+
+    async def _discover_matches(self, account_id: int) -> tuple[list[dict], str]:
+        """看看被监听的人有没有新比赛，返回 ``(比赛列表, 实际用的源)``。
+
+        **默认走 OpenDota 的 ``recentMatches``。** 这个接口读的是 Steam 的
+        比赛历史，比赛一结束就能看见，**不等任何解析队列**；STRATZ 的
+        ``player.matches`` 走它自己的索引，要等它把这场建进去 ——
+        2026-12-05 周末活动模式高峰实测，这一等最长到 23 小时，而同一时刻
+        OpenDota 已经能看见这位玩家后面四五场（领先 7~20 小时）。
+        「发现」这一步本来只需要一个 match_id，没必要陪着解析队列一起等。
+
+        另一条同速的路是 Valve 自己的 ``GetMatchHistory``（见
+        :func:`dota_steam.get_match_history`）：它和 ``recentMatches`` 同源，
+        但不占 OpenDota 额度。**只有显式设成 ``steam`` 才会用**，因为必须配
+        ``steam_api_key``、玩家设私密时会返回空、国内还时常连不上 ——
+        没有 key 的人默认走上去就是白等。
+
+        回退原则：OpenDota 报错（429、超时）或返回空时**退回原来的 STRATZ
+        轮询**。换源是为了更快，不能因为换源把比赛漏掉。只有用户把
+        ``watch_discover_source`` 显式设成 ``opendota`` 时才不换 —— 那种情况下
+        把失败如实报出来，好过偷偷换源掩盖问题。``steam`` 失败则回落 OpenDota
+        （同速但不要 key，是更稳的那一级）。
+
+        额度：OpenDota 无 key 时按出口 IP 算 3000 次/天，轮询预算
+        （``watch_daily_budget``，默认 1800）本来就是照这个额度留的余量，
+        所以这一路切换不额外吃额度，只是把「本来准备花在轮询上的那份」花在
+        更实时的接口上。走 ``steam`` 时这笔开销完全不落在 OpenDota 上。
+        """
+        choice = self._discover_source_choice()
+
+        # ---- 显式选了 Steam：先走 Valve 官方，失败回落 OpenDota ----
+        # 这条路和 OpenDota 的 recentMatches 同源同速，但**不占 OpenDota 的
+        # 出口 IP 额度**，适合「监听的人多、想把额度全留给取详情」的场合。
+        # 不做默认：它必须配 steam_api_key，玩家设了私密时还会返回空
+        # （见 dota_steam.get_match_history），没有 key 的人会白等。
+        if choice == "steam":
+            key = str(self.cfg("steam_api_key", "") or "").strip()
+            if not key:
+                logger.warning(
+                    f"[dota2] 玩家 {account_id}：watch_discover_source=steam "
+                    "但没配 steam_api_key，本轮改走 OpenDota"
+                )
+            else:
+                rows = await dota_steam.get_match_history(
+                    account_id, key, limit=20
+                )
+                if rows:
+                    return rows, "Steam"
+                logger.info(
+                    f"[dota2] 玩家 {account_id}：Steam 比赛历史没拿到，"
+                    "本轮改走 OpenDota"
+                )
+
+        if choice != "stratz":
+            client = getattr(self, "_opendota_client", None)
+            # 按 SOURCE_KIND 认身份而不是 isinstance —— 与数据源组合层的口径一致，
+            # 打桩/包装类同样能声明自己是哪一端。
+            if getattr(client, "SOURCE_KIND", "") == "opendota":
+                try:
+                    # recentMatches 固定最多 20 场（OpenDota 硬上限），
+                    # 对「看看有没有新比赛」来说绰绰有余。
+                    rows = await client.get_recent_matches(account_id, limit=20)
+                    if rows:
+                        return rows, "OpenDota"
+                    logger.info(
+                        f"[dota2] 玩家 {account_id}：OpenDota 比赛历史返回空，"
+                        "本轮改走 STRATZ"
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"[dota2] 玩家 {account_id}：OpenDota 比赛历史不可用"
+                        f"（{e}），本轮改走 STRATZ"
+                    )
+            if choice == "opendota":
+                return [], "OpenDota"
+
+        source = self._watch_source()
+        rows = await source.get_player_matches(account_id, limit=8)
+        label = "STRATZ" if source is getattr(self, "_stratz_client", None) else "OpenDota"
+        return rows, label
 
     def _build_esports(self):
         """构造职业赛事数据源（Liquipedia）。关掉开关时返回 ``None``。
@@ -2679,11 +2795,24 @@ class Dota2Plugin(Star):
             # 支付方式、按次计费（$0.0001/次）。写成免费会让人白跑一趟，而这是启动
             # 日志里**唯一**一行相关提示，看的人会当真（2026-11-11 用户当场纠正：
             # 「你自己说的 opendota 没有免费的 key，只有收费的」—— 原话是我自己写错的）。
+            discover = self._discover_source_choice()
+            if discover == "steam":
+                discover_note = (
+                    "「发现新比赛」走 Steam 官方接口，不占这一份额度，"
+                    "这一份只留给「发现之后取详情」。")
+            elif discover == "stratz":
+                discover_note = (
+                    "「发现新比赛」走 STRATZ（按 token 计），不占这一份额度，"
+                    "这一份只留给「发现之后取详情」。")
+            else:
+                discover_note = (
+                    "「发现新比赛」也走这一份（recentMatches），由 watch_daily_budget "
+                    "限住；额度不够时把 watch_discover_source 设成 steam 或 stratz，"
+                    "把那笔开销挪出 OpenDota。")
             logger.info(
                 "[dota2] 未配置 OpenDota API Key：额度按出口 IP 计（3000 次/天、60 次/分），"
                 "且被限流拒绝的请求同样计数。OpenDota 没有免费 Key —— 要提额度只能绑定"
-                "支付方式按次计费（$0.0001/次，3000 次/分、无日限）；日常省额度靠"
-                "「监听轮询优先走 STRATZ」，那份额度按 token 计、不吃这一份。"
+                "支付方式按次计费（$0.0001/次，3000 次/分、无日限）。" + discover_note
             )
         return source
 
@@ -8420,16 +8549,21 @@ class Dota2Plugin(Star):
 
         umo = event.unified_msg_origin
 
-        # 每次新比赛都会消耗一次大模型调用，因此限制单会话的监听数量，
-        # 防止群里任何人都能无限叠加监听把配额吃掉。
+        # 默认不限（cap <= 0）。以前默认限 5，理由是「每场新比赛都要一次大模型
+        # 调用」；但真正会把功能用坏的只有数据源额度，而额度已经交给
+        # ``watch_daily_budget`` / ``watch_discover_source`` 两项配置自己管：
+        # 人数一多，轮询间隔会按人数自动拉长（见 :meth:`_watch_poll_plan`），
+        # 撞到最长间隔时日志里会如实报出来。再叠一层人为上限，只是多一道
+        # 没人记得的墙 —— 想限的人自己配个正数即可。
         if self.store.find_watcher(umo, account_id) is None:
-            cap = max(1, int(self.cfg("watch_max_per_session", 5)))
-            if len(self.store.list_watchers(umo)) >= cap:
+            cap = int(self.cfg("watch_max_per_session", 0) or 0)
+            if _watch_cap_exceeded(cap, len(self.store.list_watchers(umo))):
                 yield event.plain_result(
                     f"⚠️ 本会话的监听数量已达上限（{cap} 个）。\n"
                     f"请先用 `/d2 监听列表` 查看现有监听，"
                     f"并用 `/d2 取消监听 <账号|全部>` 清理后再添加。\n"
-                    f"如需提高上限，请调整插件配置项 `watch_max_per_session`。"
+                    f"如需提高上限，请调整插件配置项 `watch_max_per_session`"
+                    f"（设为 0 表示不限）。"
                 )
                 return
 
@@ -10379,7 +10513,7 @@ class Dota2Plugin(Star):
         """算出这一轮该隔多久再轮询，外加一句给人看的理由。
 
         **为什么按人数算。** 一轮的请求数等于「去重后的被监听玩家数」——
-        每位玩家一次 ``get_player_matches``。固定间隔在小规模时浪费额度、
+        每位玩家一次比赛列表请求（见 :meth:`_discover_matches`）。固定间隔在小规模时浪费额度、
         在大规模时又把天额度吃光：插件来自市场，一个 bot 被多个群共用是常态，
         监听 3 个人和监听 30 个人完全是两笔账，不该共用同一个 180 秒。
 
@@ -10389,10 +10523,17 @@ class Dota2Plugin(Star):
         **公式**：人数 × 86400 ÷ 每日预算。一轮发 N 次、一天要跑
         86400/间隔 轮，两者相乘就是日消耗，反解出间隔。
 
+        **预算按发现源取，不是写死一个数**（见 :func:`_watch_budget_for`）：
+        OpenDota 无 Key 一天只有 3000 次、按出口 IP 计、被拒掉的也照样扣；
+        STRATZ 按 token 1 万次/天；Valve 的 WebAPI 按 key 计、量级 10 万次/天，
+        而轮询几乎是它唯一的消费者。所以换到 Steam 之后，同一份配置会自动
+        宽松下来（6 个人直接落到 120 秒下限），不需要为换源再改一次预算；
+        ``watch_daily_budget`` 填正数时才以用户为准，且仍按源封顶。
+
         **为什么按「天」而不按「分钟」**：实测 6 位玩家每分钟才 1.2 次请求，
         只占 60 次/分钟里的 2%，日志里却每分钟都有 429 —— 分钟配额被同一个
         出口 IP 上的其它消费者占着，我们发多少都控制不了它。能控制的只有
-        一天花掉多少，别把 3000 次/天 的天额度吃干净。
+        一天花掉多少，别把天额度吃干净。
 
         Args:
             watchers: 当前监听者列表（``store.list_watchers()`` 的原样输出）。
@@ -10415,17 +10556,28 @@ class Dota2Plugin(Star):
             # 用配置值空转即可（真正的兑现节拍是 PENDING_TICK_SECONDS）。
             return fixed, "当前没有监听者"
 
-        raw = int(self.cfg("watch_daily_budget", WATCH_DAILY_REQUEST_BUDGET) or 0)
-        budget = raw if raw > 0 else WATCH_DAILY_REQUEST_BUDGET
-        budget = max(120, min(budget, WATCH_DAILY_REQUEST_CAP))
+        raw = int(self.cfg("watch_daily_budget", 0) or 0)
+        source = self._discover_source_choice()
+        budget = _watch_budget_for(source, raw)
 
         ideal = count * 86400 / budget
         if ideal > WATCH_AUTO_MAX_INTERVAL:
             # 撞上限了：人太多，按最长间隔也还是会超预算。如实说，别假装没问题。
-            # 但两种严重程度要分开说：3000 以内只是把余量吃掉了，
+            # 走 OpenDota 时还要再分两种严重程度：3000 以内只是把余量吃掉了，
             # 超过 3000 是真的会被限流，用户该做的处置完全不同。
             need = count * 86400 // WATCH_AUTO_MAX_INTERVAL
-            if need > OPENDOTA_DAILY_QUOTA:
+            # 提示必须按**实际计量维度**说。切到 Valve 或 STRATZ 之后，轮询根本
+            # 不占 OpenDota 的 IP 额度，还照着 3000 次去劝人「减少监听人数」，
+            # 就是把一个已经不存在的问题当成天花板 —— 该做的是调高预算。
+            if source == "steam":
+                tail = (
+                    "轮询走 Steam 官方接口（额度记在 WebAPI key 上，不占 OpenDota），"
+                    "把 watch_daily_budget 调高就能缩短间隔")
+            elif source == "stratz":
+                tail = (
+                    "轮询走 STRATZ（按 token 计 1 万次/天，不占 OpenDota），"
+                    "把 watch_daily_budget 调高就能缩短间隔")
+            elif need > OPENDOTA_DAILY_QUOTA:
                 tail = (
                     f"已超过 OpenDota 每天 {OPENDOTA_DAILY_QUOTA} 次的额度，"
                     "这规模只能减少监听人数或拆分到多台机器")
@@ -10437,7 +10589,9 @@ class Dota2Plugin(Star):
                 f"{count} 位玩家，已撞上限 {WATCH_AUTO_MAX_INTERVAL} 秒；"
                 f"这样一天仍要约 {need} 次，{tail}")
         interval = int(round(max(WATCH_AUTO_MIN_INTERVAL, ideal)))
-        note = f"{count} 位玩家，预算 {budget} 次/天"
+        label = {"steam": "Steam", "stratz": "STRATZ"}.get(source, "OpenDota")
+        mode = "按源自动" if raw <= 0 else "手动设定"
+        note = f"{count} 位玩家，{label} {mode}，预算 {budget} 次/天"
         if ideal < WATCH_AUTO_MIN_INTERVAL:
             note += f"（公式算得 {int(ideal)} 秒，已按下限 {WATCH_AUTO_MIN_INTERVAL} 秒）"
         return interval, note
@@ -10575,9 +10729,10 @@ class Dota2Plugin(Star):
         （含测试）忽略它也不会改变行为。
         """
         try:
-            # 轮询走**便宜的**那端（默认 STRATZ token），不占 OpenDota 的
-            # 出口 IP 日额度。见 :meth:`_watch_source`。
-            matches = await self._watch_source().get_player_matches(account_id, limit=8)
+            # 「发现」优先走 OpenDota 的比赛历史 —— 它读 Steam 的记录，比赛
+            # 一结束就看得见，不用等数据源的解析队列。失败才退回 STRATZ
+            # （见 :meth:`_discover_matches`）。
+            matches, discovered_by = await self._discover_matches(account_id)
         except OpenDotaError as e:
             logger.warning(f"[dota2] 拉取玩家 {account_id} 比赛列表失败：{e}")
             return {"account_id": account_id, "error": str(e)}
@@ -10585,8 +10740,15 @@ class Dota2Plugin(Star):
         if not matches:
             # 空列表要单独记：它可能是「这人真的没打过」，也可能是数据源
             # 抽风返回了空。不记的话，日志里这两种情况长得一模一样。
-            logger.info(f"[dota2] 玩家 {account_id}：数据源返回空列表（本轮无比赛）")
-            return {"account_id": account_id, "fetched": 0, "queued": 0}
+            logger.info(
+                f"[dota2] 玩家 {account_id}：数据源返回空列表（本轮无比赛，源 {discovered_by}）"
+            )
+            return {
+                "account_id": account_id,
+                "fetched": 0,
+                "queued": 0,
+                "source": discovered_by,
+            }
 
         latest = max(int(m.get("match_id") or 0) for m in matches)
 
@@ -10604,8 +10766,45 @@ class Dota2Plugin(Star):
                 "latest": latest,
                 "floor": floor,
                 "queued": 0,
+                "source": discovered_by,
             }
         new_matches.sort(key=lambda m: int(m.get("match_id") or 0))
+
+        # ---- 一次发现太多：只补最近几场，更早的推进基线不推 ----
+        # 正常情况一轮最多发现一两场（刚打完一局）。一次冒出一大把，只可能是
+        # 「换了发现源」「停机很久」或者「数据源卡了很久之后突然放出」——
+        # 这些比赛多半是几小时前的旧局，逐条补推会把群刷屏。
+        # 2026-12-07 实测：切到 OpenDota 后第一轮吐出 20 场，群里当场问
+        # 「怎么一下刷出来这么一大片」。设成 0 表示不补推任何积压。
+        backfill = max(0, int(self.cfg("watch_backfill_limit", 3) or 0))
+        skipped: list[dict] = []
+        if len(new_matches) > backfill:
+            skipped = new_matches[:-backfill] if backfill else list(new_matches)
+            new_matches = new_matches[-backfill:] if backfill else []
+
+        if skipped:
+            last_skipped = int(skipped[-1].get("match_id") or 0)
+            updates = {
+                str(w.get("id")): last_skipped
+                for w in watchers
+                if w.get("id") and int(w.get("last_match_id") or 0) < last_skipped
+            }
+            if updates:
+                try:
+                    await self.store.update_watcher_last_match_bulk(updates)
+                except Exception as e:  # noqa: BLE001
+                    # 推进失败不算致命：下一轮还会发现它们，届时重试一遍。
+                    logger.error(f"[dota2] 推进监听基线失败（跳过积压场次）：{e}")
+                else:
+                    for watcher in watchers:
+                        watcher_id = str(watcher.get("id") or "")
+                        if watcher_id in updates:
+                            watcher["last_match_id"] = updates[watcher_id]
+            logger.info(
+                f"[dota2] 玩家 {account_id} 一次发现 {len(skipped) + len(new_matches)} 场，"
+                f"超过补推上限 {backfill}：只推最近 {len(new_matches)} 场，"
+                f"更早的 {len(skipped)} 场（截至 {last_skipped}）直接推进基线、不补推"
+            )
 
         # 被监听玩家自己的昵称（用于报告焦点玩家那一行），取第一个非空的
         focus_name = next(
@@ -10649,7 +10848,7 @@ class Dota2Plugin(Star):
         if queued:
             logger.info(
                 f"[dota2] 玩家 {account_id} 发现 {queued} 场新比赛，已加入待推送队列"
-                f"（最新 {latest}，基线 {floor}）"
+                f"（最新 {latest}，基线 {floor}，源 {discovered_by}）"
             )
 
         return {
@@ -10658,6 +10857,7 @@ class Dota2Plugin(Star):
             "latest": latest,
             "floor": floor,
             "queued": queued,
+            "source": discovered_by,
         }
 
     def _queue_pending(

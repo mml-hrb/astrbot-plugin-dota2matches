@@ -29,15 +29,15 @@
     "type": "string",
     "default": "",
     "secret": true,
-    "hint": "留空则使用匿名额度（3,000 次/天、60 次/分钟，按出口 IP 计，被 429 拒绝的请求同样计数）。注意 OpenDota 没有免费 Key：要提额度只能绑定支付方式按次计费（$0.0001/次，3,000 次/分钟、无日限），申请地址 https://www.opendota.com/api-keys。日常省额度更划算的做法是把「监听轮询」交给 STRATZ（watch_use_stratz，额度按 token 计），那份开销不吃这里的 IP 额度。",
+    "hint": "留空则使用匿名额度（3,000 次/天、60 次/分钟，按出口 IP 计，被 429 拒绝的请求同样计数）。注意 OpenDota 没有免费 Key：要提额度只能绑定支付方式按次计费（$0.0001/次，3,000 次/分钟、无日限），申请地址 https://www.opendota.com/api-keys。「发现新比赛」默认也花这一份（预算按发现源自动取，OpenDota 档是 1,800）；额度真不够时把 watch_discover_source 设成 steam，把那笔开销挪到 Valve 的 key 上（同源同速，预算自动放宽到 60,000），或设成 stratz（按 token 计，但比赛要等它自己收录，实测滞后可达 7~20 小时）。",
     "obvious_hint": true
   },
   "steam_api_key": {
-    "description": "Steam WebAPI Key（目前不使用，可留空）",
+    "description": "Steam WebAPI Key（可选，用于发现新比赛）",
     "type": "string",
     "default": "",
     "secret": true,
-    "hint": "⚠️ 目前不使用，填了也不会生效。Valve 的单场详情接口 GetMatchDetails 自 2024 年 7.36 起恒返回 HTTP 500 空响应（官方 issue #24383 已标 not planned），国内到 api.steampowered.com 还经常整段不可达 —— 所以 2026-11-11 已把 Steam 这一级从取录像地址的链路里整段删除，录像地址一律只从 OpenDota 取。这个字段和 dota_steam 模块都保留着，等 Valve 修好后能直接接回来。若届时需要填，免费申请地址：https://steamcommunity.com/dev/apikey",
+    "hint": "填了之后可以把「发现新比赛」切到 Valve 官方接口（watch_discover_source=steam）：与 OpenDota 的 recentMatches 同源同速，但不占 OpenDota 的出口 IP 额度。注意 Valve 的单场详情接口 GetMatchDetails 自 2024 年 7.36 起恒返回 HTTP 500（官方 issue 已标 not planned），所以取录像地址那一级仍然走 OpenDota；GetMatchHistory 本身是正常的（2026-12-07 实测）。另外 api.steampowered.com 在国内时常不可达，失败会自动回落 OpenDota。免费申请：https://steamcommunity.com/dev/apikey",
     "obvious_hint": true
   },
   "http_proxy": {
@@ -490,22 +490,41 @@
     "hint": "开启后会按下面的轮询间隔检查被监听玩家是否有新比赛，并在数据就绪后推送分析。"
   },
   "watch_use_stratz": {
-    "description": "轮询优先用 STRATZ",
+    "description": "发现失败时回退用 STRATZ",
     "type": "bool",
     "default": true,
-    "hint": "开启后「检查有没有新比赛」走 STRATZ（额度按 token 算，默认 10,000 次/天），不去消耗 OpenDota 的出口 IP 额度（无 key 时 3,000 次/天，且被限流拒绝的请求同样计数）。复盘、战绩等查询仍按「数据源优先级」走。没填 STRATZ Key 时自动回落到主数据源。"
+    "hint": "只在「发现新比赛」这一路失败时生效：开启则回退到 STRATZ（额度按 token 算，默认 10,000 次/天），关闭则回退到主数据源。正常情况下发现走 OpenDota 的比赛历史（见下一项），比赛一结束就能看见，不用等解析队列。复盘、战绩等查询不受这个开关影响，仍按「数据源优先级」走。没填 STRATZ Key 时自动回落到主数据源。"
+  },
+  "watch_discover_source": {
+    "description": "用什么发现新比赛",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "opendota",
+      "steam",
+      "stratz"
+    ],
+    "hint": "「看看谁有新比赛」这一步走哪个接口。auto（默认）= 优先 OpenDota 的比赛历史（recentMatches），它读的是 Steam 记录，比赛一结束就可见、**不等任何解析队列**；失败或返回空时自动退回 STRATZ。steam = 走 Valve 官方 GetMatchHistory（需配 steam_api_key），与 recentMatches 同源同速、但**不占 OpenDota 额度**，适合监听的人多、想把额度全留给取详情；没配 Key 或玩家把比赛历史设成私密时自动回落 OpenDota。opendota = 只用 OpenDota，失败也不换源（如实暴露问题）。stratz = 旧行为，始终走 STRATZ 的玩家比赛列表。注意 STRATZ 慢在**采集**而不是解析：比赛要等它自己收到才进列表，实测有比赛结束十几个小时后它连记录都没有。",
+    "obvious_hint": true
+  },
+  "watch_backfill_limit": {
+    "description": "一次最多补推几场积压比赛",
+    "type": "int",
+    "default": 3,
+    "hint": "正常情况一轮只会发现一两场新比赛。一次冒出一大把，说明是「刚换了发现源」「机器人停机很久」或「数据源卡了很久之后突然放出」——这些多半是几小时前的旧局，逐条补推会把群刷屏。超过这个数量时只推最近这么多场，更早的直接推进监听进度、不再补推（要单独看某一场用 /d2 单场 <比赛ID>）。设成 0 表示一场积压都不补推。"
   },
   "watch_auto_interval": {
     "description": "按监听人数自动决定轮询间隔",
     "type": "bool",
     "default": true,
-    "hint": "开启后间隔由「监听人数 × 86400 ÷ 每日请求预算」算出：人少时更勤、人多时自动放慢，避免把 OpenDota 每天 3000 次的额度吃干净。一个 bot 被多个群共用、监听了几十个人时尤其需要。关闭后固定用下面的「监听轮询间隔」。"
+    "hint": "开启后间隔由「监听人数 × 86400 ÷ 每日请求预算」算出：人少时更勤、人多时自动放慢。预算跟着发现源走（OpenDota 1800 / STRATZ 6000 / Steam 60000），所以切到 Steam 之后同一批人会明显更快（6 个人直接 120 秒一轮）；只有走 OpenDota 时才需要担心那 3000 次/天。一个 bot 被多个群共用、监听了几十个人时尤其需要。关闭后固定用下面的「监听轮询间隔」。"
   },
   "watch_daily_budget": {
-    "description": "每天留给监听轮询的请求次数",
+    "description": "每天留给监听轮询的请求次数（0 = 按发现源自动）",
     "type": "int",
-    "default": 1800,
-    "hint": "只在开启自动间隔时生效。OpenDota 无 Key 的额度是 3000 次/天，默认只花 1800（六成），剩下的留给主动查战绩、赛后短评和解析申请（后者按 10 倍计费）。允许调到 2400 封顶。注意：请求数还受 60 次/分钟的限流，而这个配额是按出口 IP 共享的，调高预算并不能解决 429。"
+    "default": 0,
+    "hint": "只在开启自动间隔时生效。留 0 表示按当前发现源自动取：OpenDota 走 1800（额度 3000 的六成，其余留给主动查战绩、短评和解析申请）、STRATZ 走 6000（token 额度 1 万）、Steam 走 60000（Valve 按 key 计，量级 10 万）—— 于是切到 Steam 之后同样的监听人数会明显更快，6 个人直接是 120 秒一轮。填正数则按你填的算，但仍按源封顶在容量的八成。注意请求还受每分钟限流，而 OpenDota 这一份是按出口 IP 共享的，调高预算并不能解决 429。"
   },
   "watch_interval": {
     "description": "监听轮询间隔（秒）",
@@ -587,10 +606,10 @@
     "hint": "按「会话 × 比赛」分别计数。某个会话连续这么多次没把标题发出去（例如 bot 账号掉线、平台发送通道异常），就放弃这个会话的这场推送并推进它的监听进度，不再重试——避免掉线时在后台无限循环。其他正常会话不受影响，照常推送。注意：短评正文发送失败不计数，只有标题都发不出去才计入。"
   },
   "watch_max_per_session": {
-    "description": "单会话监听数量上限",
+    "description": "单会话监听数量上限（0 = 不限）",
     "type": "int",
-    "default": 5,
-    "hint": "每场比赛都会消耗一次大模型调用，限制单会话可添加的监听数量可以避免群成员无限叠加监听。"
+    "default": 0,
+    "hint": "默认 0，即不限制单会话能加多少个监听。真正会把功能用坏的只有数据源额度，而额度由「监听轮询每日预算」和「发现新比赛用什么数据源」两项自己管：人数多了轮询间隔会按人数自动拉长，撞到 3600 秒上限时日志会如实报出来。想限制就用正数，超出的添加会被拒绝并提示清理。"
   },
   "admin_users": {
     "description": "监听管理员用户 ID",

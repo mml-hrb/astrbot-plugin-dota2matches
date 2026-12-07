@@ -56,6 +56,14 @@ from astrbot.api import logger
 #: 没有 OAuth，也没有别的门槛 —— 这也意味着 key 会长期躺在配置里。
 MATCH_DETAILS_URL = "https://api.steampowered.com/IDOTA2Match_570/GetMatchDetails/v1/"
 
+#: ``GetMatchHistory`` 的入口。**这个接口没有坏**（2026-12-07 实测 status=1、
+#: 返回的比赛与 OpenDota 的 ``recentMatches`` 逐条一致），坏的是上面那个
+#: ``GetMatchDetails``。两者都是 ``IDOTA2Match_570`` 下的，别混为一谈。
+MATCH_HISTORY_URL = "https://api.steampowered.com/IDOTA2Match_570/GetMatchHistory/v1/"
+
+#: ``GetMatchHistory`` 的 status：1 成功；2 账号无效；15 该玩家的比赛历史不公开。
+_STATUS_OK = 1
+
 #: 录像域名候选，按「国内部署下更可能命中」的顺序排列。
 REPLAY_HOSTS = ("dota2.com.cn", "valve.net")
 
@@ -87,8 +95,8 @@ def _note_failure() -> None:
     if _consecutive_failures >= _FAILURE_THRESHOLD and _cooldown_until == 0.0:
         _cooldown_until = time.monotonic() + _COOLDOWN_SECONDS
         logger.info(
-            f"[dota2] Steam 取址连续失败 {_consecutive_failures} 次，"
-            f"暂停 {int(_COOLDOWN_SECONDS / 60)} 分钟（录像地址改由 OpenDota 兜底）"
+            f"[dota2] Steam 接口连续失败 {_consecutive_failures} 次，"
+            f"暂停 {int(_COOLDOWN_SECONDS / 60)} 分钟（相关功能改由 OpenDota 兜底）"
         )
 
 
@@ -230,3 +238,111 @@ async def fetch_replay_url(
     except Exception as e:  # noqa: BLE001 - 兜底层，绝不把异常抛给业务流程
         logger.info(f"[dota2] 比赛 {match_id} 的 Steam 取址异常：{type(e).__name__}: {e}")
         return ""
+
+
+async def get_match_history(
+    account_id: int,
+    api_key: str,
+    *,
+    limit: int = 20,
+    timeout: float = 8.0,
+    proxy: str = "",
+) -> list[dict]:
+    """按玩家取最近的比赛列表，供「发现新比赛」使用。
+
+    **为什么值得存在。** ``GetMatchHistory`` 读的是 Valve 自己的比赛历史，
+    跟 OpenDota 的 ``recentMatches`` 同源同速（都是比赛一结束就看得见），
+    但**不占 OpenDota 的出口 IP 额度**。监听一天要发上千次请求，全走这条
+    的话，OpenDota 那份 3000 次/天就只剩「发现之后取详情」在用。
+
+    **为什么不做默认。** 它必须配 ``steam_api_key``，而多数使用者没有；
+    玩家把比赛历史设成私密时这里只会返回空（status 15）；
+    ``api.steampowered.com`` 在国内还时常整段不可达。所以它只是
+    ``watch_discover_source=steam`` 的显式选项，``auto`` 仍以 OpenDota 优先。
+
+    **只返回发现需要的字段。** 这个接口没有 ``game_mode``，逐人数据也只有
+    ``hero_id``；对「有没有新比赛」来说只要 ``match_id`` 就够了，详情照旧
+    从 OpenDota 取。
+
+    Args:
+        account_id: 32 位账号 ID（与 STRATZ 的 ``steamAccountId`` 同一套）。
+        api_key: Steam WebAPI key。
+        limit: 最多要几场（Valve 上限 100）。
+        timeout: 单次请求超时（秒）。默认比取址短，宁可早回落也不拖慢轮询。
+        proxy: 可选代理，与其他客户端共用同一份配置。
+
+    Returns:
+        比赛列表（最新在前，每项 ``match_id`` / ``start_time`` / ``lobby_type``）。
+        任何失败都返回 ``[]``，由调用方回落 —— 本函数不抛异常。
+    """
+    global _auth_rejected
+
+    key = (api_key or "").strip()
+    if not key or not account_id or _auth_rejected:
+        return []
+    if time.monotonic() < _cooldown_until:
+        # 冷却期：已经连续撞了几次墙，这一轮直接让 OpenDota 上。
+        return []
+
+    kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout, connect=min(5.0, timeout)),
+        "follow_redirects": True,
+        "headers": {
+            "User-Agent": "AstrBot-Plugin-Dota2/1.0 (+https://github.com/AstrBotDevs)",
+            "Accept": "application/json",
+        },
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+
+    try:
+        async with httpx.AsyncClient(**kwargs) as client:
+            resp = await client.get(
+                MATCH_HISTORY_URL,
+                params={
+                    "key": key,
+                    "account_id": int(account_id),
+                    "matches_requested": max(1, min(int(limit), 100)),
+                },
+            )
+        if resp.status_code == 403:
+            _auth_rejected = True
+            logger.warning(
+                "[dota2] Steam WebAPI 拒绝了 steam_api_key（403），"
+                "本次进程内不再尝试（请检查 key 是否有效）"
+            )
+            return []
+        if resp.status_code != 200:
+            _note_failure()
+            return []
+
+        result = (resp.json() or {}).get("result") or {}
+        status = int(result.get("status") or 0)
+        if status != _STATUS_OK:
+            # 15 不是故障，是这位玩家把比赛历史设成了私密 —— 记一条就够，
+            # 不进冷却（否则一个人的隐私设置会把所有玩家的发现一起拖停）。
+            logger.info(
+                f"[dota2] Steam 比赛历史返回 status={status}（玩家 {account_id}，"
+                "私密或账号无效），本轮不用它"
+            )
+            return []
+
+        rows: list[dict] = []
+        for item in result.get("matches") or []:
+            match_id = int(item.get("match_id") or 0)
+            if not match_id:
+                continue
+            rows.append(
+                {
+                    "match_id": match_id,
+                    "start_time": int(item.get("start_time") or 0),
+                    "lobby_type": int(item.get("lobby_type") or 0),
+                }
+            )
+        if rows:
+            _note_success()
+        return rows
+    except Exception as e:  # noqa: BLE001 - 兜底层，绝不把异常抛给轮询
+        _note_failure()
+        logger.info(f"[dota2] Steam 比赛历史请求失败：{type(e).__name__}: {e}")
+        return []
