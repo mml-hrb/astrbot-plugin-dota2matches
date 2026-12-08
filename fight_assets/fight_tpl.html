@@ -222,6 +222,39 @@ let mapReady = false;
 mapImg.onload = () => { mapReady = true; MAPW = mapImg.naturalWidth; MAPH = mapImg.naturalHeight; draw(); };
 if (D.map) mapImg.src = D.map;
 
+// =====================================================================
+// 主图瓦片（741 版 z=2 全套 20×20）
+// =====================================================================
+// 坐标系（标准 Web 金字塔，别自己再推一遍）：
+//   tile 256px，z=2 全图 = 20 × 256 = 5120px，正好覆盖世界 [8192, 24576]
+//   瓦片像素 = (world - 8192) × 0.3125 ；y 轴翻转：(24576 - world) × 0.3125
+// 5120 / 16384 = 0.3125。这样瓦片和英雄坐标用的是**同一个** [8192,24576] 视界，
+// 不存在「两套映射对不齐」的问题 —— 对齐在高地上是会出事的，差一点就从高地变低地。
+const TILE_PX = (D.tile && D.tile.px) || 256;
+const TILE_GRID = (D.tile && D.tile.grid) || 20;
+const TILE_FULL = TILE_PX * TILE_GRID;              // 5120
+const PX_PER_WU = TILE_FULL / (WORLD_HI - WORLD_LO); // 0.3125
+const w2tx = wx => (wx - WORLD_LO) * PX_PER_WU;
+const w2ty = wy => (WORLD_HI - wy) * PX_PER_WU;
+
+const TILE_URI = D.tiles || {};
+const tileImg = {};      // 索引 "x_y" -> Image（懒建，画到才加载）
+
+/** 取一块瓦片；没内联这张就返回 null（地图外围的空白区本来就没有）。 */
+function tileAt(tx, ty) {
+  const key = tx + '_' + ty;
+  if (Object.prototype.hasOwnProperty.call(tileImg, key)) return tileImg[key];
+  const uri = TILE_URI[key];
+  if (!uri) { tileImg[key] = null; return null; }
+  const im = new Image();
+  im.onload = () => { draw(); };
+  im.src = uri;
+  tileImg[key] = im;
+  return im;
+}
+const tileReady = im => !!(im && im.complete && im.naturalWidth);
+const hasTiles = Object.keys(TILE_URI).length > 0;
+
 // 头像
 const AV = {};
 for (const [slug, uri] of Object.entries(D.avatars || {})) {
@@ -479,22 +512,58 @@ function drawMapLayer() {
   const [wx0, wy1] = S2W(0, 0);          // 左上 = 世界 (小x, 大y)
   const [wx1, wy0] = S2W(w, h);          // 右下 = 世界 (大x, 小y)
 
-  if (mapReady) {
-    const px = (wx0 - WORLD_LO) / WORLD_SPAN * MAPW;
-    const py = (WORLD_HI - wy1) / WORLD_SPAN * MAPH;
-    const pw = (wx1 - wx0) / WORLD_SPAN * MAPW;
-    const ph = (wy1 - wy0) / WORLD_SPAN * MAPH;
-    g.globalAlpha = 0.92;
+  g.fillStyle = '#0b0e13';
+  g.fillRect(0, 0, w, h);
+
+  if (hasTiles) {
+    // ---- 主图：贴瓦片 ----
+    // 直接按「每块瓦片的世界范围 -> 屏幕矩形」逐块绘制，不做一次大图拼接。
+    // 拼接要处理半像素接缝，而这里的缩放比例随镜头变，接缝会随缩放游走，
+    // 反而更容易看出缝。逐块画由 canvas 自己对齐，缝只在瓦片边缘 1px 内。
+    const tx0 = Math.floor(w2tx(wx0) / TILE_PX);
+    const tx1 = Math.floor((w2tx(wx1) - 1) / TILE_PX);
+    const ty0 = Math.floor(w2ty(wy1) / TILE_PX);
+    const ty1 = Math.floor((w2ty(wy0) - 1) / TILE_PX);
+
     g.imageSmoothingEnabled = true;
     g.imageSmoothingQuality = 'high';
-    g.drawImage(mapImg, px, py, pw, ph, 0, 0, w, h);
-    g.globalAlpha = 1;
-    // 压暗一层，让头像跳出来
-    g.fillStyle = 'rgba(8,10,14,.30)';
-    g.fillRect(0, 0, w, h);
-  } else {
-    g.fillStyle = '#0b0e13';
-    g.fillRect(0, 0, w, h);
+    // 瓦片比画布略大一点（1px 重叠），抵消浮点取整后产生的发丝缝。
+    const EPS = 0.8;
+    let any = false;
+    for (let ty = ty0; ty <= ty1; ty++) {
+      for (let tx = tx0; tx <= tx1; tx++) {
+        const im = tileAt(tx, ty);
+        if (!tileReady(im)) continue;
+        // 瓦片左上/右下的世界坐标 -> 屏幕
+        const wxa = WORLD_LO + (tx * TILE_PX) / PX_PER_WU;
+        const wya = WORLD_HI - (ty * TILE_PX) / PX_PER_WU;
+        const wxb = WORLD_LO + ((tx + 1) * TILE_PX) / PX_PER_WU;
+        const wyb = WORLD_HI - ((ty + 1) * TILE_PX) / PX_PER_WU;
+        const p = W2S(wxa, wya), q = W2S(wxb, wyb);
+        g.drawImage(im, p[0] - EPS, p[1] - EPS, q[0] - p[0] + EPS * 2, q[1] - p[1] + EPS * 2);
+        any = true;
+      }
+    }
+    if (any) {
+      // 瓦片偏暗（写实渲染），叠一层极轻的提亮 + 压饱和，
+      // 免得头像在夜魇侧糊进背景。
+      g.globalCompositeOperation = 'lighter';
+      g.fillStyle = 'rgba(30,46,58,.26)';
+      g.fillRect(0, 0, w, h);
+      g.globalCompositeOperation = 'source-over';
+      // 四角轻压暗，把注意力收到中间
+      const vig = g.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.42,
+                                         w / 2, h / 2, Math.max(w, h) * 0.78);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(0,0,0,.26)');
+      g.fillStyle = vig;
+      g.fillRect(0, 0, w, h);
+    } else if (mapReady) {
+      drawFlatMap(wx0, wy1, wx1, wy0, w, h);
+    }
+  } else if (mapReady) {
+    // 没有瓦片资源时退回 1024 小地图缩放（旧行为，糊但能看）
+    drawFlatMap(wx0, wy1, wx1, wy0, w, h);
   }
 
   // 战术网格：1000 世界单位一格（约一个中路宽度），提供「跑了多远」的参照
@@ -511,6 +580,21 @@ function drawMapLayer() {
     const [, sy] = W2S(0, y);
     g.beginPath(); g.moveTo(0, sy); g.lineTo(w, sy); g.stroke();
   }
+}
+
+/** 兜底：用 1024 的小地图整幅缩放贴到画布上。 */
+function drawFlatMap(wx0, wy1, wx1, wy0, w, h) {
+  const px = (wx0 - WORLD_LO) / WORLD_SPAN * MAPW;
+  const py = (WORLD_HI - wy1) / WORLD_SPAN * MAPH;
+  const pw = (wx1 - wx0) / WORLD_SPAN * MAPW;
+  const ph = (wy1 - wy0) / WORLD_SPAN * MAPH;
+  g.globalAlpha = 0.92;
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(mapImg, px, py, pw, ph, 0, 0, w, h);
+  g.globalAlpha = 1;
+  g.fillStyle = 'rgba(8,10,14,.30)';
+  g.fillRect(0, 0, w, h);
 }
 
 /** 头像直径。
@@ -1794,7 +1878,73 @@ function draw() {
     g.fillText(`${offscreen.length} 人在视野外`, 10, h - 10);
   }
 
+  // 缩略图放最后，压在所有图层之上（它就是 HUD）。
+  drawMiniMapLayer(w, h);
+
   $('#clock').textContent = fmtClock(M.clock0 + cur);
+}
+
+/** 左下角缩略图：官方小地图 + 当前视野框。
+ *
+ * 为什么主图用写实瓦片、缩略图却用小地图：
+ * 瓦片缩到 170px 后夜魇侧会糊成一团暗色花斑，看不出轮廓；而小地图是
+ * 矢量色块，缩得再小地形边界也清楚 —— 这正是游戏内小地图该有的样子。
+ * 缩略图的职责是「定位置」，不是「看地形」。
+ */
+const MINI_S = 168, MINI_PAD = 12;
+function drawMiniMapLayer(w, h) {
+  if (!mapReady) return;
+  const S = Math.min(MINI_S, w * 0.22);
+  const x0 = MINI_PAD, y0 = h - S - MINI_PAD;
+
+  g.save();
+
+  // 背板 + 描边
+  g.fillStyle = 'rgba(8,11,15,.82)';
+  roundRect(x0 - 5, y0 - 5, S + 10, S + 10, 6);
+  g.fill();
+  g.strokeStyle = 'rgba(120,140,170,.35)';
+  g.lineWidth = 1;
+  g.strokeRect(x0 - 0.5, y0 - 0.5, S + 1, S + 1);
+
+  // 小地图本体（整幅铺满方形，它本身就是 [WORLD_LO, WORLD_HI] 的正方形）
+  g.drawImage(mapImg, x0, y0, S, S);
+
+  // 当前视野框：把屏幕四角反算回世界坐标，再映射到缩略图
+  const [wx0, wy1] = S2W(0, 0);
+  const [wx1, wy0] = S2W(cv.clientWidth, cv.clientHeight);
+  const mx = wx => x0 + (wx - WORLD_LO) / WORLD_SPAN * S;
+  const my = wy => y0 + (WORLD_HI - wy) / WORLD_SPAN * S;
+
+  const rx0 = mx(wx0), rx1 = mx(wx1);
+  const ry0 = my(wy1), ry1 = my(wy0);
+  const rw = Math.max(2, rx1 - rx0), rh = Math.max(2, ry1 - ry0);
+
+  // 视野外压暗：让「正在看哪一块」一眼可见
+  g.fillStyle = 'rgba(4,6,9,.55)';
+  g.fillRect(x0, y0, S, Math.max(0, ry0 - y0));
+  g.fillRect(x0, y0 + Math.max(0, ry1 - y0), S, Math.max(0, y0 + S - ry1));
+  g.fillRect(x0, Math.max(y0, ry0), Math.max(0, rx0 - x0), Math.min(S, ry1 - y0) - Math.max(0, ry0 - y0));
+  g.fillRect(Math.min(x0 + S, rx1), Math.max(y0, ry0),
+             Math.max(0, x0 + S - rx1), Math.min(S, ry1 - y0) - Math.max(0, ry0 - y0));
+
+  g.strokeStyle = 'rgba(255,225,140,.95)';
+  g.lineWidth = 1.4;
+  g.strokeRect(rx0, ry0, rw, rh);
+
+  // 存活英雄点位（颜色同阵营，和主图一致）
+  const i = fi(cur);
+  for (const h of Object.keys(F.x)) {
+    if (F.al[h][i] === 0) continue;
+    const x = F.x[h][i], y = F.y[h][i];
+    if (x == null || y == null) continue;
+    const px = mx(x), py = my(y);
+    if (px < x0 || px > x0 + S || py < y0 || py > y0 + S) continue;
+    g.fillStyle = H[IDX[h]].t === 0 ? '#6ce05e' : '#f0604c';
+    g.beginPath(); g.arc(px, py, 2.4, 0, Math.PI * 2); g.fill();
+  }
+
+  g.restore();
 }
 
 function fmtClock(sec) {

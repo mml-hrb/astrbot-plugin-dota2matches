@@ -57,6 +57,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #: 624 KB 的图片/JSON 混在 .py 旁边会让 `ls` 很难读，也容易被误当成模块。
 ASSETS = os.path.join(HERE, "fight_assets")
 
+#: 主图瓦片：spectral.gg 的 741 版地图金字塔，z=2 全套 20×20 共 400 张（约 1.6 MB）。
+#: 铺在 fight_assets/tiles741/z2/t_{x}_{y}.jpg。
+#: 为什么随插件走而不是运行时下载：机器人侧**没有执行外部命令的权限**，
+#: 也不能指望运行时联网 —— 生成 HTML 必须是一次纯 Python 的本地拼装。
+TILE_DIR = os.path.join(ASSETS, "tiles741", "z2")
+TILE_PX = 256
+TILE_ZOOM = 2
+TILE_GRID = 20
+
 
 # ------------------------------------------------------------------ 读输入
 def read_fine(path):
@@ -1592,14 +1601,50 @@ def data_uri(path, mime):
         return f"data:{mime};base64," + base64.b64encode(fh.read()).decode()
 
 
+def load_tiles():
+    """把 741 版 z=2 的瓦片全套读成 {索引: data URI}。
+
+    为什么在 Python 侧一次摆进 HTML，而不是让浏览器去取：
+    **机器人侧没有执行外部命令的权限**，也没有可靠的运行时联网 ——
+    生成回放必须是纯 Python 的本地拼装。所以瓦片跟着插件走，编译期就定死。
+
+    体积：400 张共约 1.6 MB，base64 后约 2.2 MB。回放 HTML 本身已经
+    带 400 KB 头像 + 200 KB 技能图标，多这 2 MB 换「任意团战都高清、
+    离线可看」，划算。单张瓦片是 jpg，肉眼差异不大，不值得再压。
+
+    Returns:
+        { "8_7": "data:image/jpeg;base64,...", ... }；目录不存在时返回 {}，
+        此时前端自动退回 map.jpg（旧行为），不会开天窗。
+    """
+    out = {}
+    if not os.path.isdir(TILE_DIR):
+        return out
+    for fn in os.listdir(TILE_DIR):
+        if not (fn.startswith("t_") and fn.endswith(".jpg")):
+            continue
+        stem = fn[2:-4]
+        if "_" not in stem:
+            continue
+        p = os.path.join(TILE_DIR, fn)
+        try:
+            if os.path.getsize(p) < 400:   # 空瓦片（地图外围纯黑），跳过
+                continue
+            out[stem] = data_uri(p, "image/jpeg")
+        except OSError:
+            continue
+    return out
+
+
 def load_assets(heroes):
-    """底图 + 本窗口出场英雄的头像，全部内联成 data URI。
+    """底图 + 本窗口出场英雄的头像 + 地图瓦片，全部内联成 data URI。
 
     ⚠ 为什么要内联：外链头像在无头截图/离线打开时会因为没加载完而画成空块，
     看着像渲染 bug，其实是时序问题（这条踩过两次）。
     头像先由 mkavatar.js 裁成 72×72 webp，127 张合计约 385KB，可接受。
+
+    瓦片（tiles）是主图；``map`` 是缩略图的底图，也作为瓦片缺失时的兜底。
     """
-    out = {"map": None, "avatars": {}}
+    out = {"map": None, "avatars": {}, "tiles": {}}
     mp = os.path.join(ASSETS, "map.jpg")
     if os.path.exists(mp):
         out["map"] = data_uri(mp, "image/jpeg")
@@ -1611,6 +1656,8 @@ def load_assets(heroes):
         for h in heroes:
             if h in table:
                 out["avatars"][h] = "data:image/webp;base64," + table[h]
+
+    out["tiles"] = load_tiles()
     return out
 
 
@@ -2172,6 +2219,10 @@ def build(
         "hue": HUE,
         "map": assets["map"],
         "avatars": assets["avatars"],
+        # 主图瓦片（741 z=2 全套，键形如 "8_7"）。前端按当前视口挑着解码，
+        # 不必一次全画 —— 用不到的就只是躺在 DATA 里的字符串。
+        "tiles": assets["tiles"],
+        "tile": {"px": TILE_PX, "z": TILE_ZOOM, "grid": TILE_GRID},
     }
 
     # 技能图标：只取本场真正出现的技能，取不到的就不出现在 icons 里，
