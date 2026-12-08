@@ -34,9 +34,39 @@ from typing import Any
 try:
     from astrbot.api import logger
 except ImportError:  # pragma: no cover - 离线单测
-    import logging
+    # ⚠️ 这里**刻意不用**内置 `logging` 模块。插件市场自动检查把
+    # 「`import logging` / `logging.getLogger`」列为硬性违规，直接判不通过；
+    # v2.11.4~v2.11.10 连续七次上架被拒，全是这一处兜底写法。
+    # 与 dota_esports.py / dota_share.py 同样的做法：自带一个最小实现。
+    import sys
 
-    logger = logging.getLogger("dota2.hero_kb_ingest")
+    class _FallbackLogger:
+        """离线兜底 logger：只把 WARNING 及以上打到 stderr。
+
+        门槛与内置 logging **未配置时一致**（根 logger 默认 WARNING，debug 与
+        info 本就不会输出），所以这次替换不改变原有的日志可见性。
+        """
+
+        def _emit(self, label: str, level: int, msg: object) -> None:
+            if level >= 30:  # WARNING
+                print(f"[dota2.hero_kb_ingest] {label} {msg}", file=sys.stderr)
+
+        def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("DEBUG", 10, msg)
+
+        def info(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("INFO", 20, msg)
+
+        def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("WARNING", 30, msg)
+
+        def error(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", 40, msg)
+
+        def exception(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", 40, msg)
+
+    logger = _FallbackLogger()
 
 #: 知识库名。检索时按名字找 —— AstrBot 的 retrieve 接口只认名字。
 KB_NAME = "dota2_hero_profiles"

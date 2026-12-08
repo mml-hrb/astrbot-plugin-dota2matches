@@ -4556,6 +4556,75 @@ y 轴翻转 = (24576 - worldY) × 0.3125
   版本号。中间有跳号（`v1.7.1 → v1.9.1`、`v2.0.2 → v2.2.1`），那些版本号在
   仓库建立之前或没有对应提交，补不了也不该编。
 
+### ⚠️ 市场自动检查的硬性红线（`import logging`）
+
+**唯一一条把本插件卡了七次的规则**（v2.11.4、v2.11.6、v2.11.7、v2.11.8、
+v2.11.9、v2.11.10、v2.11.12 的审稿意见指的都是同一处）：
+
+> 日志记录器**必须且只能**从 `astrbot.api` 导入，**严禁** `import logging` /
+> `logging.getLogger`，包括 `except ImportError` 的离线兜底分支。
+
+审稿人连兜底分支都要读，所以「只有离线才走」不构成理由。正确写法（全仓库统一）：
+
+```python
+try:  # 插件目录被作为包加载时
+    from astrbot.api import logger
+except ImportError:  # 离线单测 / 从工作区脚本直接 import 时
+    # ⚠️ 刻意不用内置 logging，自带一个最小实现顶上
+    import sys
+
+    class _FallbackLogger:
+        def _emit(self, label, level, msg):
+            if level >= 30:  # WARNING，与内置 logging 未配置时的门槛一致
+                print(f"[dota2.xxx] {label} {msg}", file=sys.stderr)
+
+        def debug(self, msg, *a, **k): self._emit("DEBUG", 10, msg)
+        def info(self, msg, *a, **k): self._emit("INFO", 20, msg)
+        def warning(self, msg, *a, **k): self._emit("WARNING", 30, msg)
+        def error(self, msg, *a, **k): self._emit("ERROR", 40, msg)
+        def exception(self, msg, *a, **k): self._emit("ERROR", 40, msg)
+
+    logger = _FallbackLogger()
+```
+
+现状：`dota_esports.py` / `dota_pool.py` / `dota_share.py` / `dota_icons.py` /
+`dota_hero_kb_ingest.py` 走兜底写法，其余模块直接 `from astrbot.api import logger`。
+
+**新增模块时自查一条命令**（应零输出）：
+
+```bash
+grep -rn "^\s*import logging\|logging\.getLogger" --include=*.py . | grep -v "\.git/"
+```
+
+### 市场元数据的必填与易漏字段
+
+本地校验在 `astrbot/core/star/updater.py: _PluginUpdater.validate_plugin_metadata`，
+只强制 `name` / `desc` / `version` / `author` 四个**非空字符串**（`version` 加不加
+`v` 都能过，云端会归一化成不带 `v` 的 `2.11.12`）。
+
+但「能加载」≠「符合市场规范」。实测 3738 个市场插件：
+
+| 字段 | 填写率 | 本插件 | 说明 |
+|---|---|---|---|
+| `category` | **100%** | 2026-12-08 才补 | 不写则云端记 `metadata_category=其他`，只剩发布时手选的 `category_override` |
+| `logo.png` | 多数有 | 2026-12-08 才补 | 1:1、256×256，放插件根目录；`logo_path` 由 AstrBot 自动探测 |
+| `support_platforms` | 37% | 2026-12-08 才补 | 省略 = 支持全部平台，但详情页这一栏会空着 |
+| `social_link` | 9% | 2026-12-08 补 | 可选 |
+
+`category` 的合法 ID 见官方文档「推荐的插件市场分类」：`utility` / `ai_context` /
+`entertainment` / `game` / `media` / `productivity` / `integration` /
+`platform_adapter` / `provider_adapter` / `other`。本插件是 `game`。
+
+⚠️ **AstrBot 源码并不读 `category`**（`StarMetadata` 里没有这个字段），所以本地
+加载一切正常、问题只在云端收录时暴露 —— 别用「插件能加载」判断元数据合规。
+
+**打包体积**：`zip ≤ 16 MB`（CI 硬拒）。本插件 `git ls-files` 全量压缩后
+**4.9 MB**（含 400 张地图瓦片 1.6 MB），还有充足余量。新增二进制资源前后都量一次：
+
+```bash
+git ls-files -z | tar --null -T - -czf /tmp/p.zip && ls -lh /tmp/p.zip
+```
+
 标准动作走脚本（**先拉取同步** → 提交 → 打 tag → 推送一体，并挡掉重复推送）：
 
 ```bash

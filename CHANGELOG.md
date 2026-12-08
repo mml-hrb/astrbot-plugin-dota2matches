@@ -9,6 +9,14 @@
 
 ---
 
+## v2.11.13 — 2026-12-08
+
+- **修掉连续七次上架被拒的那处 logger 写法**：`dota_share.py`、`dota_icons.py`、`dota_hero_kb_ingest.py` 三个模块仍在用 `import logging` / `logging.getLogger`。插件市场的自动检查把这条列为**硬性违规**（「logger 必须且只能从 `astrbot.api` 导入」），所以 v2.11.4、v2.11.6~v2.11.10 全部判不通过——七份审稿意见每次指的都是同一处。现在三个文件都改成 `try: from astrbot.api import logger / except ImportError: 自带 _FallbackLogger`，与 `dota_esports.py`、`dota_pool.py` 早先修过的写法一致；离线单测照样能 import，兜底只把 WARNING 及以上打到 stderr，日志可见性与之前完全相同。
+- **补齐市场元数据里长期缺的字段**：新增 `category: game`（此前 `metadata.yaml` 里没有这个字段，云端于是只能记 `metadata_category=其他`，只剩发布时手选的一个 override；市场 3738 个插件全部填了这一项）、`social_link`、`support_platforms`，以及一直没有的 `logo.png`（256×256，取游戏内地图为底叠播放三角，兼顾「这是 Dota」和「这是回放」两条信息；市场列表里 48px 以上清晰可辨，32px 仍能认出播放键与环）。
+- 全仓库复查 `import logging` 为 **0 处**；`ruff check` 除既有的 E501 行长外无告警；165 个单测全过；`_PluginUpdater.validate_plugin_metadata` 官方校验通过；`git ls-files` 全量压缩 **4.9 MB**（CI 上限 16 MB，含 400 张地图瓦片 1.6 MB）。
+
+---
+
 ## v2.11.12 — 2026-12-08
 
 - **团战回放的底图换成了游戏原版地形**：以前整张图只有一张 1024px 的小地图，团战视口约 3800 世界单位、合 1180 屏幕像素，等于把 1024 放大到 1180 以上——一个像素掰成两半，地形糊成色块。而 DOTA 有高低地，看不清就分不出这波团到底在坡上还是坡下，这对复盘是硬伤。现在主图改用 **741 版的地图瓦片**（20×20 共 400 张，跟着插件走，1.6 MB），正好 1:1 不放大，树林、河道、台阶都看得清；左下角补一块**小地图缩略图**（沿用原来的 1024 小地图），带黄色视野框和存活点位，用来「定位置」——主图只覆盖全图 23%，光看地形认不出在哪。两套分工：缩略图看位置，主图看地形。

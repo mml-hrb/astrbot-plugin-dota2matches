@@ -31,13 +31,47 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
-import logging
 import os
 import re
 import urllib.error
 import urllib.request
 
-logger = logging.getLogger(__name__)
+# 日志记录器**必须且只能**从 `astrbot.api` 导入。插件市场自动检查把
+# 「`import logging` / `logging.getLogger`」列为硬性违规，直接判不通过
+# （v2.11.4~v2.11.10 连续七次被这一条卡掉，见 CHANGELOG）。
+try:  # 插件目录被作为包加载时
+    from astrbot.api import logger
+except ImportError:  # 离线单测 / 从工作区脚本直接 import 时
+    # ⚠️ 刻意**不用**内置 `logging` 模块，自带一个最小实现顶上。
+    import sys
+
+    class _FallbackLogger:
+        """离线兜底 logger：只把 WARNING 及以上打到 stderr。
+
+        门槛与内置 logging **未配置时一致**（根 logger 默认 WARNING，debug 与
+        info 本就不会输出），所以这次替换不改变原有的日志可见性。
+        """
+
+        def _emit(self, label: str, level: int, msg: object) -> None:
+            if level >= 30:  # WARNING
+                print(f"[dota2.icons] {label} {msg}", file=sys.stderr)
+
+        def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("DEBUG", 10, msg)
+
+        def info(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("INFO", 20, msg)
+
+        def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("WARNING", 30, msg)
+
+        def error(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", 40, msg)
+
+        def exception(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", 40, msg)
+
+    logger = _FallbackLogger()
 
 CDN_BASE = "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react"
 
