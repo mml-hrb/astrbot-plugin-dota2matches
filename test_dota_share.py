@@ -188,6 +188,52 @@ class DefaultDirTest(unittest.TestCase):
             self.assertIsNone(share.default_dist_dir())
 
     def test_returns_dir_when_package_points_here(self):
+        """包内 dist 有 index.html 时可用（老版本部署走这条）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "astrbot"
+            dist = fake / "dashboard" / "dist"
+            dist.mkdir(parents=True)
+            (dist / "index.html").write_text("", encoding="utf-8")
+            (fake / "__init__.py").write_text("", encoding="utf-8")
+            mod = type("M", (), {"__file__": str(fake / "__init__.py")})
+            with mock.patch.dict("sys.modules", {"astrbot": mod}):
+                got = share.default_dist_dir()
+            self.assertEqual(got, dist.resolve())
+
+    def test_prefers_data_dir_over_package(self):
+        """data/dist 优先 —— 这是 12-07 升级后真正被服务的目录。
+
+        回归用例：本模块曾只认包内路径，AstrBot 升级到 data/dist 之后
+        写进去的文件再也访问不到，托管链接全部 404。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            (data / "dist").mkdir(parents=True)
+            (data / "dist" / "index.html").write_text("", encoding="utf-8")
+
+            fake = Path(tmp) / "astrbot"
+            pkg_dist = fake / "dashboard" / "dist"
+            pkg_dist.mkdir(parents=True)
+            (pkg_dist / "index.html").write_text("", encoding="utf-8")
+            (fake / "__init__.py").write_text("", encoding="utf-8")
+            mod = type("M", (), {"__file__": str(fake / "__init__.py")})
+
+            fake_paths = mock.MagicMock()
+            fake_paths.get_astrbot_data_path = lambda: str(data)
+            with mock.patch.dict("sys.modules", {
+                "astrbot": mod,
+                "astrbot.core.utils.astrbot_path": fake_paths,
+            }):
+                got = share.default_dist_dir()
+            self.assertEqual(got, (data / "dist").resolve(),
+                             "必须优先用 data/dist，否则服务读不到")
+
+    def test_rejects_dir_without_index_html(self):
+        """没有 index.html 的目录不是有效 WebUI，不能往里写。
+
+        实测：包内 dist 现在就没有 index.html（AstrBot 只把它当 bundled 回退），
+        选中它等于把文件丢进黑洞。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "astrbot"
             (fake / "dashboard" / "dist").mkdir(parents=True)
@@ -195,7 +241,7 @@ class DefaultDirTest(unittest.TestCase):
             mod = type("M", (), {"__file__": str(fake / "__init__.py")})
             with mock.patch.dict("sys.modules", {"astrbot": mod}):
                 got = share.default_dist_dir()
-            self.assertEqual(got, (fake / "dashboard" / "dist").resolve())
+            self.assertIsNone(got, "没有 index.html 的目录不该被选中")
 
 
 if __name__ == "__main__":

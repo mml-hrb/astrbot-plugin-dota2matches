@@ -881,6 +881,8 @@ ITEM_CORE_CN = {
     "tranquil_boots": "静谧之鞋",
     "guardian_greaves": "卫士胫甲",
     "blade_mail": "刃甲",
+    "maelstrom": "漩涡",
+    "chipped_vest": "碎裂背心",
     "manta": "分身斧",
     "gungir": "群鸦之戒",
     "swift_blink": "迅捷闪烁",

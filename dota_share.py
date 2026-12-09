@@ -73,16 +73,50 @@ _NAME_RE = re.compile(r"^d2r-[A-Za-z0-9_-]{8,32}\.html$")
 
 
 def default_dist_dir() -> Path | None:
-    """dashboard 的静态目录；找不到就返回 None（调用方据此退回发文件）。"""
+    """dashboard 的静态目录；找不到就返回 None（调用方据此退回发文件）。
+
+    解析顺序**必须和 AstrBot 自己的 ``resolve_dashboard_dist()`` 一致**，
+    否则写进去的文件不会被任何一个 HTTP 路由服务到。
+
+    AstrBot 的优先级（astrbot/core/dashboard_assets.py）：
+      1. ``get_astrbot_data_path() / "dist"``   —— 用户数据目录，优先
+      2. ``astrbot.__file__/dashboard/dist``   —— 包内 bundled，回退
+
+    **判据是目录里有没有 ``index.html``**：没有 index.html 的目录不是有效
+    WebUI，AstrBot 启动时会判定「WebUI is NOT ready」并且不会用它提供服务。
+
+    这段是 2026-12-08 踩出来的真实事故：AstrBot 在 12-07 09:01 升级后把
+    WebUI 装到 ``data/dist``，服务随之切过去；本模块仍硬编码包内路径，
+    于是**所有新发布的链接都是 404**。而包里还留着 12-04 的旧回放文件，
+    「文件明明在、却打不开」，非常具有迷惑性 —— 直到把同名文件分别放进
+    两个目录做对照，才发现服务只读 data/dist。
+    """
     try:
         import astrbot  # 只在宿主里能导入
     except Exception:  # noqa: BLE001 - 独立运行时没有这个包
         return None
+
+    candidates: list[Path] = []
+    # 1. 用户数据目录（当前版本的真实服务目录）
     try:
-        path = Path(astrbot.__file__).resolve().parent / "dashboard" / "dist"
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        candidates.append(Path(get_astrbot_data_path()) / "dist")
+    except Exception:  # noqa: BLE001 - 老版本没有这个模块
+        pass
+    # 2. 包内 bundled（老版本走这条）
+    try:
+        candidates.append(Path(astrbot.__file__).resolve().parent / "dashboard" / "dist")
     except Exception:  # noqa: BLE001
-        return None
-    return path if path.is_dir() else None
+        pass
+
+    for path in candidates:
+        try:
+            if path.is_dir() and (path / "index.html").is_file():
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def detect_public_base(port: int = DEFAULT_PORT, timeout: float = 3.0) -> str:

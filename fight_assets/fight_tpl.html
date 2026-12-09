@@ -818,13 +818,115 @@ function sparks(x, y, k, U, rgb, a, seed) {
   }
 }
 
+/**
+ * 技能视觉指纹。
+ *
+ * 为什么需要：色相（hue）是按**伤害类型**给的，不是按技能。
+ * 实测一场团战里 aoe 形态 26 个技能有 22 个都是 phys（同一个黄），
+ * burst 15 个全是 phys。于是「散弹」「余震」「回音击」画出来是
+ * 三个一模一样的黄色虚线圆 —— 盲测时子 agent 的原话是
+ * 「半径颜色完全一致，仅圆心不同」，只能靠位置猜，猜不出来。
+ *
+ * 这里不改颜色（颜色已经承载了「哪个阵营/什么伤害」的信息，动它会乱），
+ * 只在**形状细节**上按技能名生成一组稳定的指纹：
+ *   dash  虚线节奏（每个技能固定，不同技能可区分）
+ *   spokes 外圈刻度的条数（4/6/8/12，一眼能数）
+ *   fill  是否加一层内填充
+ *   rot   刻度起始角度
+ *
+ * 关键性质：**同名技能永远同一套指纹，不同名技能大概率不同**。
+ * 这不是「画得像真实技能」，而是「让观众能把两次施法对上号」——
+ * 在不知道真实美术长什么样的前提下，这是唯一诚实且有效的做法。
+ */
+function spellFingerprint(name) {
+  const s = String(name || '');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const spokes = [4, 6, 8, 12][h % 4];
+  return {
+    dash: [[3, 4], [7, 5], [2, 3], [10, 4]][(h >> 3) % 4],
+    spokes,
+    fill: ((h >> 7) & 1) === 1,
+    rot: rnd01(h % 997) * Math.PI * 2,
+  };
+}
+
 /** 无落点/方向记录时只提示施法，不从附近英雄猜测目标。 */
-function unknownCast(cp, U, rgb, fade) {
+/**
+ * 目标未记录时的本地效果。
+ *
+ * 录像里约一半技能拿不到受击目标（漩涡 80%、bolt 52%、aoe 50%）。
+ * 以前这里一律画一个虚线小圆 —— 圆形是「范围示意」的通用符号，
+ * 于是「直线技能」和「扇形技能」看起来完全一样，观众只能看到
+ * 有人身上多了个圈，不知道放的是哪种招。
+ *
+ * 形态（fx.f）本身是确定的，来自技能表，不依赖目标。所以这里按形态
+ * 画各自的**形状特征**，方向取一个由时间派生的固定值（每次都一样，
+ * 不会闪烁抖动画不出一条稳定的线）。方向不保证准，形状保证准 ——
+ * 这个取舍是明确的：认技能靠形状，位置本来就不知道，画了也不对。
+ */
+function unknownCast(cp, U, rgb, fade, form, fp) {
+  const a = rnd01(0.37) * Math.PI * 2;   // 固定角度，别每帧变
+  // 指纹对象必须自带完整的 dash 数组。早先这里直接 setLineDash(f.dash)，
+  // 一旦 fp 结构不完整（undefined / 缺字段）就抛 TypeError 把整帧打断，
+  // 表现为「某些技能一放，后面所有特效全部消失」——比画得不好严重得多。
+  const fp0 = fp && Array.isArray(fp.dash) ? fp : spellFingerprint('');
+  const f = {
+    dash: Array.isArray(fp0.dash) ? fp0.dash : [4, 4],
+    spokes: fp0.spokes || 4,
+    fill: !!fp0.fill,
+    rot: typeof fp0.rot === 'number' && isFinite(fp0.rot) ? fp0.rot : 0,
+  };
+  g.save();
   g.strokeStyle = 'rgba(' + rgb + ',' + (0.7 * fade) + ')';
   g.lineWidth = 1.8;
-  g.setLineDash([3, 4]);
-  g.beginPath(); g.arc(cp[0], cp[1], U * 0.72, 0, Math.PI * 2); g.stroke();
-  g.setLineDash([]);
+
+  if (form === 'line') {
+    // 短射线 + 箭头，表达「朝一个方向打出去」
+    const L = U * 1.9;
+    const ex = cp[0] + Math.cos(a) * L, ey = cp[1] + Math.sin(a) * L;
+    g.setLineDash(f.dash);
+    g.beginPath(); g.moveTo(cp[0], cp[1]); g.lineTo(ex, ey); g.stroke();
+    g.setLineDash([]);
+    g.beginPath();
+    g.moveTo(ex, ey);
+    g.lineTo(ex - Math.cos(a - 0.42) * U * 0.34, ey - Math.sin(a - 0.42) * U * 0.34);
+    g.moveTo(ex, ey);
+    g.lineTo(ex - Math.cos(a + 0.42) * U * 0.34, ey - Math.sin(a + 0.42) * U * 0.34);
+    g.stroke();
+  } else if (form === 'cone') {
+    // 扇形：只有两条边 + 一段弧，明确是「扇形」而不是圆
+    const R = U * 1.5, sp = Math.PI / 5;
+    g.setLineDash(f.dash);
+    g.beginPath();
+    g.arc(cp[0], cp[1], R, a - sp, a + sp);
+    g.moveTo(cp[0], cp[1]); g.lineTo(cp[0] + Math.cos(a - sp) * R, cp[1] + Math.sin(a - sp) * R);
+    g.moveTo(cp[0], cp[1]); g.lineTo(cp[0] + Math.cos(a + sp) * R, cp[1] + Math.sin(a + sp) * R);
+    g.stroke();
+    g.setLineDash([]);
+  } else {
+    // 范围 / 其它：刻度条数与虚线节奏都取自技能指纹，
+    // 让「散弹」「余震」「回音击」不再是三个一模一样的圆。
+    const R = U * 0.72;
+    if (f.fill) {
+      g.fillStyle = 'rgba(' + rgb + ',' + (0.10 * fade) + ')';
+      g.beginPath(); g.arc(cp[0], cp[1], R, 0, Math.PI * 2); g.fill();
+    }
+    g.setLineDash(f.dash);
+    g.beginPath(); g.arc(cp[0], cp[1], R, 0, Math.PI * 2); g.stroke();
+    g.setLineDash([]);
+    for (let n = 0; n < f.spokes; n++) {
+      const t0 = f.rot + n * Math.PI * 2 / f.spokes;
+      g.beginPath();
+      g.moveTo(cp[0] + Math.cos(t0) * R * 0.80, cp[1] + Math.sin(t0) * R * 0.80);
+      g.lineTo(cp[0] + Math.cos(t0) * R * 1.16, cp[1] + Math.sin(t0) * R * 1.16);
+      g.stroke();
+    }
+  }
+  g.restore();
 }
 
 // 只对可确认的技能名标注“大招”；不把高伤害或多人命中直接判成大招。
@@ -872,6 +974,21 @@ function drawSpellLabels(i) {
       priority: focus ? 4 : info.major ? 3 : info.control ? 2 : 1 });
   }
   candidates.sort((a, b) => b.priority - a.priority || b.fx.t - a.fx.t);
+
+  // 同一英雄短时间内放多个技能（团战里常见：先手跳进来交三连），
+  // 如果每个技能各占一个标签位，位置会互相挤掉 —— 实测 t=58.5 那帧
+  // 撼地者的「余震/回音击/灼烧印记」三个标签一个都没画出来，因为它
+  // 们的候选位置全被彼此和英雄头像占满。合并成「余震 +2」后，
+  // 一个位置就能表达「这个人连交了三个」，不再整组消失。
+  const byHero = new Map();
+  for (const c of candidates) {
+    const arr = byHero.get(c.fx.c);
+    if (arr) arr.push(c); else byHero.set(c.fx.c, [c]);
+  }
+  const groups = [...byHero.values()];
+  for (const arr of groups) arr.sort((a, b) => b.priority - a.priority || a.fx.t - b.fx.t);
+  groups.sort((a, b) => b[0].priority - a[0].priority || b[0].fx.t - a[0].fx.t);
+
   const boxes = [], used = new Set(), AP = avatarPx();
   // 避开击杀横幅；屏幕越小，标签预算越紧。
   const top = (D.kills || []).some(k => cur >= k.t && cur <= k.t + 2.6) ? 66 : 6;
@@ -881,15 +998,21 @@ function drawSpellLabels(i) {
   g.save();
   g.globalCompositeOperation = 'source-over';
   g.textAlign = 'left'; g.textBaseline = 'middle';
-  for (const event of candidates) {
+  for (const group of groups) {
     if (boxes.length >= (mobile ? 3 : 5)) break;
+    const event = group[0];
     const { fx, info, cp, age, life } = event;
     const key = fx.c + ':' + info.name;
     if (used.has(key)) continue;
     const hero = H[fx.c];
     if (!hero) continue;
-    const title = (info.major ? '大招 · ' : info.control ? '控制 · ' : '') + info.name;
-    const detail = hero.n + ' · ' + fxShape(fx);
+    // 同一英雄的其余技能合并成「+N」：明细放进 detail 行，
+    // 鼠标悬停看不到，但看画面的人能知道「他这一波交了不止这一个」。
+    const extra = group.slice(1).map(x => x.info.name);
+    const title = (info.major ? '大招 · ' : info.control ? '控制 · ' : '') + info.name
+      + (extra.length ? ' +' + extra.length : '');
+    const detail = hero.n + ' · ' + fxShape(fx)
+      + (extra.length ? ' · ' + extra.slice(0, 2).join('/') + (extra.length > 2 ? '…' : '') : '');
     g.font = '600 ' + (mobile ? 11 : 12) + 'px sans-serif';
     // 技能图标占一格。有图标时整框加宽、文字右移 —— 挤在一起会把标题压成省略号，
     // 那比不放图标更糟（「大招 · 衰…」）。
@@ -948,9 +1071,27 @@ function drawSpellLabels(i) {
  * 现在拉到 0.75 秒：既能看清形态，又不会和下一次施法重叠。
  * 有实测时长（持续型）的仍用实测，只是给一个 0.45 的下限。
  */
+/**
+ * 一个特效「看得见」多久（秒）。
+ *
+ * ⚠️ 这里有个长期存在的错：原来直接 `return Math.max(fx.d, 0.45)`，
+ * 而 `fx.d` 是技能/物品的**效果持续时长**（debuff 多久），不是画面停留。
+ * 两者根本不是一回事：灼烧印记 d=8.56、碎裂背心 d=4.06，
+ * 于是两个瞬发技能会在屏幕上各自留 8 秒和 4 秒的微光残影 ——
+ * 团战里同时挂三四个这种长尾，画面糊成一片，而且看不出「这是刚放的」。
+ * 更麻烦的是它污染了盲测：答案里列着 8 秒前放的技能，画面上其实早就
+ * 只剩一点点余晖，根本无从辨认。
+ *
+ * 现在按「玩家能读到这个技能」的时长来定，只看形态：
+ *  - 持续型范围（aoe/aura/line/cone）本身有场地，留到 min(d, 2.4)；
+ *  - 瞬发（bolt/point/burst/chain/selfbuf）一律短促，最多 0.9。
+ */
 function fxLife(fx) {
-  if (fx.d && fx.d > 0) return Math.max(fx.d, 0.45);
-  return 0.75;
+  if (fx.f === 'aoe' || fx.f === 'aura' || fx.f === 'line' || fx.f === 'cone') {
+    return Math.max(Math.min(fx.d || 0, 2.4), 0.85);
+  }
+  if (fx.f === 'chain') return Math.min(fx.d || 0, 1.2) || 0.8;
+  return 0.85;
 }
 
 /**
@@ -1129,7 +1270,7 @@ function drawFxLayer(i, air) {
       // ---- 圆形范围：持续型画成有生命力的场，瞬发画成扩张冲击波 ----
       case 'aoe': {
         // fx.r 是命中人数，不能据此推导半径。固定小尺寸虚线仅表示范围形态。
-        if (!tp) { unknownCast(cp, U, rgbB, fade); break; }
+        if (!tp) { unknownCast(cp, U, rgbB, fade, 'aoe', spellFingerprint(fx.n)); break; }
         const R = Math.min(U * 1.35, cv.clientWidth * 0.13, 82);
         const sustained = (fx.d || 0) >= 1.0;
         const seed = fx.t * 3.1 + fx.c;
@@ -1188,7 +1329,7 @@ function drawFxLayer(i, air) {
 
       // ---- 直线：沟壑 / 肉钩 / 强力击，甩出一条带白热芯的光柱 ----
       case 'line': {
-        if (!tp) { unknownCast(cp, U, rgbB, fade); break; }
+        if (!tp) { unknownCast(cp, U, rgbB, fade, 'line', spellFingerprint(fx.n)); break; }
         const dx = tp[0] - cp[0], dy = tp[1] - cp[1];
         const L0 = Math.hypot(dx, dy) || 1;
         const ux = dx / L0, uy = dy / L0;
@@ -1227,7 +1368,7 @@ function drawFxLayer(i, air) {
 
       // ---- 扇形：龙息 / 声波，靠近施法者更亮的锥形光 ----
       case 'cone': {
-        if (!tp) { unknownCast(cp, U, rgbB, fade); break; }
+        if (!tp) { unknownCast(cp, U, rgbB, fade, 'cone', spellFingerprint(fx.n)); break; }
         const a0 = Math.atan2(tp[1] - cp[1], tp[0] - cp[0]);
         const R = Math.min(U * (1.1 + 0.5 * Math.min(1, p * 2)), cv.clientWidth * 0.18, 100);
         const sp = Math.PI / 5;
@@ -1317,7 +1458,7 @@ function drawFxLayer(i, air) {
 
       // ---- 落点：收缩的定位环 + 十字准星（雷霆之击这类）----
       case 'point': {
-        if (!tp) { unknownCast(cp, U, rgbB, fade); break; }
+        if (!tp) { unknownCast(cp, U, rgbB, fade, 'aoe', spellFingerprint(fx.n)); break; }
         const at = tp;
         const k = Math.min(1, age / 0.30);
         const aa = (1 - k) * fade;
@@ -1345,7 +1486,36 @@ function drawFxLayer(i, air) {
 
       // ---- 弹跳：锯齿状闪电（雷神之锤、连锁类）----
       case 'chain': {
-        if (!tp) break;
+        // ⚠️ 漩涡这类「攻击触发的连锁闪电」在录像里**没有受击目标记录**
+        //（实测 20 次里 16 次 g=-1），原来这里直接 break，等于全场最高频的
+        // 特效一个像素都不画 —— 画面只有头像在掉血，看不出发生了什么。
+        // 没有目标时就绕施法者画一段向外跳跃的锯齿电弧：方向不确定但
+        // 「有电在跳」这件事是确定的，也比什么都不画强得多。
+        if (!tp) {
+          const segs0 = 9;
+          const pts0 = [[cp[0], cp[1]]];
+          const dir = rnd01(fx.t * 7.3) * Math.PI * 2;
+          const reach = U * 0.95 * (0.5 + 0.5 * e);
+          for (let n = 1; n <= segs0; n++) {
+            const k = n / segs0;
+            const a = dir + (rnd01(fx.t * 11 + n) - 0.5) * 1.6;
+            const rr = reach * k;
+            const jx = (rnd01(fx.t * 17 + n) - 0.5) * U * 0.3;
+            const jy = (rnd01(fx.t * 19 + n) - 0.5) * U * 0.3;
+            pts0.push([cp[0] + Math.cos(a) * rr + jx, cp[1] + Math.sin(a) * rr + jy]);
+          }
+          const stroke0 = () => {
+            g.beginPath();
+            g.moveTo(pts0[0][0], pts0[0][1]);
+            for (let n = 1; n < pts0.length; n++) g.lineTo(pts0[n][0], pts0[n][1]);
+          };
+          glowPath(stroke0, rgbB, Math.max(1.8, U * 0.07), 0.9 * fade);
+          g.strokeStyle = 'rgba(' + rgbB + ',' + (0.9 * fade) + ')';
+          g.lineWidth = Math.max(1, U * 0.03);
+          stroke0(); g.stroke();
+          blob(cp[0], cp[1], U * 0.30, rgbB, 0.6 * fade);
+          break;
+        }
         const dx = tp[0] - cp[0], dy = tp[1] - cp[1];
         const L = Math.hypot(dx, dy) || 1;
         const nx = -dy / L, ny = dx / L;
