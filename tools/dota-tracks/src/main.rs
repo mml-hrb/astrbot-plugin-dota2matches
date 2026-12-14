@@ -58,6 +58,9 @@ struct HeroPaths {
     max_mana: Option<FieldPath>,
     level: Option<FieldPath>,
     life_state: Option<FieldPath>,
+    /// 装备格：`m_hItems.0000` ~ `m_hItems.0008`（6 主格 + 3 后备），与 Java Snap 的列数一致。
+    /// 存的是**实体句柄**，要再经 `EntityManager::find_by_handle` 换成物品实体。
+    items: [Option<FieldPath>; 9],
 }
 
 impl HeroPaths {
@@ -77,6 +80,7 @@ impl HeroPaths {
             max_mana: f("m_flMaxMana"),
             level: f("m_nCurrentLevel"),
             life_state: f("m_lifeState"),
+            items: std::array::from_fn(|i| f(&format!("m_hItems.{i:04}"))),
         }
     }
 
@@ -149,6 +153,14 @@ struct Tracks {
     hp_rows: HashMap<(u32, u32), HpRow>,
     /// 每个实体的最新状态（本体 + 全部幻象），每 tick 刷新，到点整体落盘。
     latest: HashMap<u32, HpRow>,
+    /// 英雄句柄 -> 9 个装备格句柄（每 tick 刷新，快照时再换成物品名）。
+    latest_items: HashMap<u32, [u32; 9]>,
+    /// items.csv 的行。
+    items_rows: Vec<ItemsRow>,
+    /// 只看战报时跳过逐帧导出：`fine.csv` 是全部产物里最大的一份（实测 80 MB），
+    /// 而战报、数据块都用不到它。跳过时**不创建这个文件** —— 留一个空文件会让
+    /// 缓存逻辑以为「已有逐帧数据」，之后要看回放时永远不会自动补。
+    skip_fine: bool,
     /// 上次 dump 快照的 tick，用来做全局对齐的间隔控制。
     last_snapshot_tick: u32,
     /// 眼位实体 -> 记录（同一实体逐 tick 更新 last）。
@@ -253,6 +265,19 @@ struct HpRow {
     y: f64,
 }
 
+/// items.csv 的一行：``t,pid,handle,hero,item1..item9``。装备栏快照，与 hp 同节奏。
+///
+/// 带 ``handle`` 是为了让分析层能像 hp 那样把本体与幻象分开 ——
+/// 幻象也是 ``CDOTA_Unit_Hero_*`` 实体，装备栏还往往是空的或复制的，
+/// 混进来会让「开打前他手里有什么」随机取到一个幻象身上。
+struct ItemsRow {
+    tick: u32,
+    pid: usize,
+    handle: u32,
+    hero: String,
+    items: [String; 9],
+}
+
 /// ward.csv 的一行：``name, entity_id, team, born, x, y, last, level``。
 struct WardRow {
     class: String,
@@ -294,7 +319,10 @@ impl Tracks {
             level_paths: None,
             hp_rows: HashMap::new(),
             latest: HashMap::new(),
+            latest_items: HashMap::new(),
+            items_rows: Vec::new(),
             last_snapshot_tick: 0,
+            skip_fine: false,
             wards: HashMap::new(),
             ward_paths: HashMap::new(),
             combat: Vec::new(),
@@ -356,9 +384,9 @@ impl ReplayObserver for Tracks {
         //
         // 用「与上次相差」而不是 `net_tick % N == 0`：录像里 tick 增量实测为 2，
         // 全是偶数的序列永远碰不到奇数模数，会让采样率莫名其妙掉一半。
-        if net_tick.saturating_sub(self.last_snapshot_tick) >= SNAPSHOT_TICKS
-            && !self.latest.is_empty()
-        {
+        let snapshot_now = net_tick.saturating_sub(self.last_snapshot_tick) >= SNAPSHOT_TICKS
+            && !self.latest.is_empty();
+        if snapshot_now {
             self.last_snapshot_tick = net_tick;
             let snapshot: Vec<HpRow> = self.latest.values().cloned().collect();
             for mut row in snapshot {
@@ -395,6 +423,32 @@ impl ReplayObserver for Tracks {
                     }
                 }
             }
+        }
+
+        // 装备快照：与 hp 同一个节奏。格子句柄 → 物品实体 → 类名。
+        // 先收进局部再写回，避免同时借 `latest_items` 和 `items_rows`。
+        if snapshot_now {
+            let mut rows = Vec::new();
+            for (hero, handles) in &self.latest_items {
+                let Some(hero_entity) = manager.find(*hero) else { continue };
+                let mut items: [String; 9] = Default::default();
+                for (i, h) in handles.iter().enumerate() {
+                    if *h == 0 {
+                        continue;
+                    }
+                    if let Some(item) = manager.find_by_handle(*h) {
+                        items[i] = item.class_name.to_string();
+                    }
+                }
+                rows.push(ItemsRow {
+                    tick: net_tick,
+                    pid: self.hero_pid.get(hero).copied().unwrap_or(usize::MAX),
+                    handle: *hero,
+                    hero: hero_entity.class_name.to_string(),
+                    items,
+                });
+            }
+            self.items_rows.extend(rows);
         }
     }
 
@@ -436,6 +490,7 @@ impl ReplayObserver for Tracks {
         // 消失前那一刻被反复写进 hp.csv，看起来像个不动的英雄。
         if op.has(EntityOp::DELETED) {
             self.latest.remove(&entity.index);
+            self.latest_items.remove(&entity.index);
             return;
         }
         self.hero_hits += 1;
@@ -465,10 +520,11 @@ impl ReplayObserver for Tracks {
         // 两者节奏不同，只有 fine 在这里判到期。hp 快照每 tick 都刷新，
         // 由 on_tick_start 统一落盘 —— 否则各实体的采样相位会错开，
         // 下游按时刻行看血量时，每行只剩三四个英雄。
-        let due_fine = match self.last_sample.get(&entity.index) {
-            Some(prev) => tick.saturating_sub(*prev) >= self.stride,
-            None => true,
-        };
+        let due_fine = !self.skip_fine
+            && match self.last_sample.get(&entity.index) {
+                Some(prev) => tick.saturating_sub(*prev) >= self.stride,
+                None => true,
+            };
 
         let Some((x, y)) = paths.pos(entity) else { return };
 
@@ -500,6 +556,13 @@ impl ReplayObserver for Tracks {
         // 本体与幻象各占一份，导出端不做任何取舍 ——「哪条是本体」需要跨采样点
         // 才能判断，是分析侧的事（下游 _read_hp 按最大 maxHp 的句柄认）。
         // 导出端一过滤，满血幻象这种情形就再也没法在分析层补救了。
+        // 装备格只存句柄；换物品实体要 manager，放到 on_tick_start 的快照里做，
+        // 那里才有 `replay.entity_manager`。
+        let mut item_handles = [0u32; 9];
+        for (i, slot) in paths.items.iter().enumerate() {
+            item_handles[i] = e_get(entity, slot).and_then(as_u32).unwrap_or(0);
+        }
+
         self.latest.insert(entity.index, HpRow {
             tick,
             handle: entity.index,
@@ -513,6 +576,7 @@ impl ReplayObserver for Tracks {
             x,
             y,
         });
+        self.latest_items.insert(entity.index, item_handles);
 
         if due_fine {
             self.last_sample.insert(entity.index, tick);
@@ -544,21 +608,25 @@ impl ReplayObserver for Tracks {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
-        eprintln!("usage: dota-tracks <demo> [stride_ticks=1] [--out DIR]");
+        eprintln!("usage: dota-tracks <demo> [stride_ticks=1] [--out DIR] [--no-fine]");
         return ExitCode::from(2);
     };
     let path = PathBuf::from(first);
     let mut stride: u32 = 1;
     let mut out_dir: Option<PathBuf> = None;
+    let mut skip_fine = false;
     while let Some(a) = args.next() {
         if a == "--out" {
             out_dir = args.next().map(PathBuf::from);
+        } else if a == "--no-fine" {
+            skip_fine = true;
         } else if let Ok(v) = a.parse() {
             stride = v;
         }
     }
 
     let mut obs = Tracks::new(stride);
+    obs.skip_fine = skip_fine;
     let t0 = Instant::now();
     let replay = match parse_replay_file(&path, &mut obs) {
         Ok(r) => r,
@@ -604,6 +672,7 @@ fn main() -> ExitCode {
     eprintln!("眼位实体 {}", obs.wards.len());
     eprintln!("战斗日志事件 {}", obs.combat.len());
     eprintln!("hp 采样行 {}", obs.hp_rows.len());
+    eprintln!("装备快照行 {}", obs.items_rows.len());
 
     match out_dir {
         Some(dir) => {
@@ -624,7 +693,7 @@ fn main() -> ExitCode {
                 eprintln!("写入 {} 失败：{e}", dir.display());
                 return ExitCode::FAILURE;
             }
-            eprintln!("已写出 {} 下的 fine/hp/ward/combat/visibility", dir.display());
+            eprintln!("已写出 {} 下的 fine/hp/ward/items/combat/visibility", dir.display());
         }
         None => {
             // 不带 --out 时保持老行为：fine.csv 打到 stdout。
@@ -644,14 +713,19 @@ fn write_all(
     vis: Option<&gem_core::collectors::VisibilityRecords>,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let mut f = BufWriter::new(std::fs::File::create(dir.join("fine.csv"))?);
-    write_fine(&mut f, obs);
-    f.flush()?;
+    if !obs.skip_fine {
+        let mut f = BufWriter::new(std::fs::File::create(dir.join("fine.csv"))?);
+        write_fine(&mut f, obs);
+        f.flush()?;
+    }
     let mut f = BufWriter::new(std::fs::File::create(dir.join("hp.csv"))?);
     write_hp(&mut f, obs);
     f.flush()?;
     let mut f = BufWriter::new(std::fs::File::create(dir.join("ward.csv"))?);
     write_wards(&mut f, obs);
+    f.flush()?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("items.csv"))?);
+    write_items(&mut f, obs);
     f.flush()?;
     let mut f = BufWriter::new(std::fs::File::create(dir.join("combat.jsonl"))?);
     write_combat(&mut f, obs);
@@ -725,6 +799,30 @@ fn write_wards(w: &mut impl Write, obs: &Tracks) {
             "{},{},{},{:.1},{:.0},{:.0},{:.1},1",
             r.class, r.index, r.team, r.born, r.x, r.y, r.last
         );
+    }
+}
+
+/// `items.csv`：`t,pid,hero,item1,...,item9`，与 Java Snap 的列结构一致。
+///
+/// 但格子里写的是**物品实体类名**（`CDOTA_Item_BlinkDagger`），不是 Java 那种
+/// `blinkdagger` / `blade_mail` 混写的 key —— 导出一份原始名，转换留给分析层：
+/// 那边本来就有中文名表、`_normalize_item_key` 和旧名别名，
+/// 在 Rust 里再塞一张 id→key 表只会多一处要同步的东西。
+fn write_items(w: &mut impl Write, obs: &Tracks) {
+    for r in &obs.items_rows {
+        let pid = if r.pid == usize::MAX { -1i64 } else { r.pid as i64 };
+        let _ = write!(
+            w,
+            "{:.1},{},{},{}",
+            f64::from(r.tick) / TICKS_PER_SECOND,
+            pid,
+            r.handle,
+            r.hero
+        );
+        for item in &r.items {
+            let _ = write!(w, ",{item}");
+        }
+        let _ = writeln!(w);
     }
 }
 

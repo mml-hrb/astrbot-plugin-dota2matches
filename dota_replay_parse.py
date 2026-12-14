@@ -210,10 +210,76 @@ async def run_tracks(
             )
 
 
+async def run_tracks_all(
+    binary: str,
+    demo: str,
+    out_dir: str,
+    *,
+    stride: int = 2,
+    skip_fine: bool = False,
+    timeout: float = TRACKS_TIMEOUT,
+) -> None:
+    """跑内置 ``dota-tracks --out``，**一次写出全部解析产物**。
+
+    替掉 Java 的 ``Snap`` / ``Dump`` / ``Eco`` / ``Fine`` 四个 class：
+    ``fine.csv`` / ``hp.csv`` / ``ward.csv`` / ``items.csv`` /
+    ``combat.jsonl`` / ``visibility.csv`` 一次成型，全程不启 JVM。
+
+    与 :func:`run_tracks` 的区别只是「写哪儿」：那个把 ``fine.csv`` 打到 stdout
+    （老调用方的接口），这个落一整个目录。两者解析逻辑完全一样。
+
+    Args:
+        skip_fine: 跳过逐帧导出。只看战报时用它省 80 MB —— 此时**不会创建**
+            ``fine.csv``，留空文件会让缓存逻辑误以为已有逐帧数据，
+            之后要看回放时永远不会自动补。
+
+    Raises:
+        ReplayError: 二进制起不来、超时，或退出码非零。
+    """
+    proc = None
+    err = b""
+    if os.name != "nt" and not os.access(binary, os.X_OK):
+        try:
+            os.chmod(binary, 0o755)
+        except OSError:
+            pass
+    cmd = [binary, demo, str(stride), "--out", out_dir]
+    if skip_fine:
+        cmd.append("--no-fine")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise ReplayError(
+                f"解析超时（dota-tracks 超过 {int(timeout)} 秒）"
+            ) from exc
+    except FileNotFoundError as exc:
+        raise ReplayError(f"无法启动 dota-tracks：{binary}") from exc
+    finally:
+        # 同 run_java：热重载会 cancel 后台任务，残留进程会一直占内存。
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+    if proc is not None and proc.returncode != 0:
+        tail = "\n".join(
+            (err or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        )
+        raise ReplayError(
+            f"解析失败（dota-tracks 退出码 {proc.returncode}）：{tail}"
+        )
+
+
 #: 胜率曲线的输出标记。``run_java`` 把 stderr 并进了 stdout，
 #: 不加标记的话 slf4j 的日志会和 JSON 混在一起。
 WIN_MARKER = "WINCHANCE:"
-
 #: 只导胜率时的 JVM 上限与超时。实测 38 MB demo 用 6.5 秒、157 MB 内存 ——
 #: 它不解析战斗日志、不采样血量，比完整解析轻两个数量级。
 WIN_HEAP_MB = 256
@@ -353,10 +419,29 @@ def _read_hp(path: str) -> dict[str, list[tuple]]:
     血量上限」，幻象不会有更高的一刻，本体 25 级那天就压过去了。
     """
     series: dict[str, list[tuple]] = {}
-    if not os.path.exists(path):
-        return series
-    # npc -> 实体句柄 -> 该实体全部采样行
+    for npc, by_handle in _hp_groups(path).items():
+        series[npc] = _pick_main_handle(by_handle)[1]
+    return series
+
+
+def main_hero_handles(path: str) -> dict[str, int]:
+    """``{npc: 本体实体句柄}``，判据与 :func:`_read_hp` 完全一致。
+
+    用途是让 :func:`read_items` 把幻象的装备行剔掉 —— 幻象同样是
+    ``CDOTA_Unit_Hero_*`` 实体，装备栏却是空的或复制的，混进来会让
+    「开打前他手里有什么」随机取到幻象身上。
+    """
+    return {
+        npc: _pick_main_handle(by_handle)[0]
+        for npc, by_handle in _hp_groups(path).items()
+    }
+
+
+def _hp_groups(path: str) -> dict[str, dict[int, list[tuple]]]:
+    """读 hp.csv 并按实体分组：``{npc: {实体句柄: [行]}}``。"""
     groups: dict[str, dict[int, list[tuple]]] = {}
+    if not os.path.exists(path):
+        return groups
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             parts = line.strip().split(",")
@@ -372,14 +457,23 @@ def _read_hp(path: str) -> dict[str, list[tuple]]:
                 continue
             npc = canon_npc(parts[2])
             groups.setdefault(npc, {}).setdefault(handle, []).append(row)
-    for npc, by_handle in groups.items():
-        if len(by_handle) == 1:
-            series[npc] = next(iter(by_handle.values()))
-            continue
-        best = max(by_handle.values(),
-                   key=lambda rows: (max(r[2] for r in rows), len(rows)))
-        series[npc] = best
-    return series
+    return groups
+
+
+def _pick_main_handle(by_handle: dict[int, list[tuple]]) -> tuple[int, list[tuple]]:
+    """从同一 npc 的多个实体里挑本体，返回 ``(句柄, 该实体的行)``。
+
+    判据：**曾经达到的最大 maxHp** 最高的那个；并列时取采样多的
+    （本体在场时间最长）。不能按「当帧 maxHp」挑 —— 满血幻象与本体同值。
+    """
+    if len(by_handle) == 1:
+        handle = next(iter(by_handle))
+        return handle, by_handle[handle]
+    handle = max(
+        by_handle,
+        key=lambda h: (max(r[2] for r in by_handle[h]), len(by_handle[h])),
+    )
+    return handle, by_handle[handle]
 
 
 def _read_combat(path: str) -> list[dict]:
@@ -496,11 +590,47 @@ def _short(npc: Any) -> str:
     return raw
 
 
-def read_items(path: str) -> dict[str, list[tuple[float, list[str]]]]:
+def _item_key(raw: Any) -> str:
+    """录像里的物品标识 → 常量表用的 key。
+
+    两个导出器给的形式不同：
+
+    · Java ``Eco``：已经小写的 key（``blinkdagger``、``blade_mail``）；
+    · 内置 ``dota-tracks``：**物品实体类名**（``CDOTA_Item_BlinkDagger``）。
+
+    统一成前者：去掉 ``CDOTA_Item_`` 前缀再转小写，下划线**保留**
+    （``CDOTA_Item_Black_King_Bar`` → ``black_king_bar``）—— 后面
+    :func:`_normalize_item_key` 会连下划线一起抹掉，这里留着是为了
+    和 Java 的产物逐行对得上，方便排查。
+
+    下划线不能在这里就抹掉：``_normalize_item_key`` 之前还有一层
+    ``_LEGACY_ITEM_KEYS`` 别名表，它按「抹掉下划线的大小写无关形式」查，
+    提前抹会让 ``blade_mail`` 和 ``blademail`` 的差别提前消失。
+    """
+    name = str(raw or "").strip()
+    if name.startswith("CDOTA_Item_"):
+        name = name[len("CDOTA_Item_"):]
+    return name.lower()
+
+
+def read_items(
+    path: str,
+    main_handles: dict[str, int] | None = None,
+) -> dict[str, list[tuple[float, list[str]]]]:
     """装备快照：``{npc名: [(demo时间, [装备...]), ...]}``（按时间升序）。
 
     这里**必须保留时间**：团战分析要的是「开打前他手里有什么」，
     取全场最后一次会把团战后补的装备算进去，直接误导判断。
+
+    两种导出产物都读得下，靠「英雄名那一列」定位而不是固定下标：
+
+    · Java ``Eco``：``t,pid,hero,item×9``；
+    · 内置 ``dota-tracks``：``t,pid,handle,hero,item×9``（多一列实体句柄）。
+
+    ``main_handles`` 是 :func:`main_hero_handles` 的结果，给出后只保留本体那些行。
+    幻象同样是 ``CDOTA_Unit_Hero_*``，装备栏却是空的或复制的；一场比赛里
+    齐天大圣能刷出两万多行幻象装备，不剔会让「开打前他手里有什么」随机命中幻象。
+    没有句柄列的老 Java 产物本来就只含本体，不传也安全。
     """
     out: dict[str, list[tuple[float, list[str]]]] = {}
     if not os.path.exists(path):
@@ -510,12 +640,32 @@ def read_items(path: str) -> dict[str, list[tuple[float, list[str]]]]:
             parts = line.strip().split(",")
             if len(parts) < 4:
                 continue
+            hidx = next(
+                (i for i, v in enumerate(parts) if v.startswith("CDOTA_Unit_Hero_")),
+                None,
+            )
+            if hidx is None:
+                continue
+            npc = canon_npc(parts[hidx])
+            if main_handles is not None and hidx >= 3:
+                try:
+                    handle = int(parts[hidx - 1])
+                except ValueError:
+                    handle = None
+                want = main_handles.get(npc)
+                if handle is not None and want is not None and handle != want:
+                    continue
             try:
                 when = float(parts[0])
             except ValueError:
                 continue
-            npc = canon_npc(parts[2])
-            out.setdefault(npc, []).append((when, [x for x in parts[3:] if x]))
+            out.setdefault(npc, []).append((
+                when,
+                # 配方不算装备：它临占用一个格子，对「他手里有什么」没有意义，
+                # 留着还会把真正的装备挤出前六格。Java 的 Eco 也不给配方。
+                [k for k in (_item_key(x) for x in parts[hidx + 1:] if x)
+                 if not k.startswith("recipe")],
+            ))
     for rows in out.values():
         rows.sort(key=lambda r: r[0])
     return out

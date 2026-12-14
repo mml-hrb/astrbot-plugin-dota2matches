@@ -44,10 +44,10 @@ def check_fine(binary, out_csv):
 
 
 def check_all(binary):
-    """全量路径：四个产物。"""
-    subprocess.run([binary, DEM, str(STRIDE), "--out", WORK], check=True,
-                   stdout=subprocess.DEVNULL)
-    for name in ("fine.csv", "hp.csv", "ward.csv", "combat.jsonl", "visibility.csv"):
+    """全量路径：六个产物，走插件真实调用的 run_tracks_all。"""
+    asyncio.run(P.run_tracks_all(binary, DEM, WORK, stride=STRIDE))
+    for name in ("fine.csv", "hp.csv", "ward.csv", "items.csv",
+                 "combat.jsonl", "visibility.csv"):
         p = os.path.join(WORK, name)
         assert os.path.exists(p), "缺产物 %s" % name
         print("  %-14s %6d KB" % (name, os.path.getsize(p) // 1024))
@@ -89,7 +89,19 @@ def check_all(binary):
     seen = sum(1 for v in vis if v["sees"])
     print("  visibility %d 条事件，%d 个英雄，被看见 %d / 不在视野 %d"
           % (len(vis), len(heroes), seen, len(vis) - seen))
-    return hp, combat, wards, vis
+
+    # 装备：先不带句柄过滤统计原始规模，再按本体句柄过滤一遍。
+    raw_items = P.read_items(os.path.join(WORK, "items.csv"))
+    main = P.main_hero_handles(os.path.join(WORK, "hp.csv"))
+    kept = P.read_items(os.path.join(WORK, "items.csv"), main)
+    assert len(kept) == 10, "装备只认出 %d 个英雄" % len(kept)
+    n_raw = sum(len(v) for v in raw_items.values())
+    n_kept = sum(len(v) for v in kept.values())
+    print("  items.csv 原始 %d 行 -> 剔幻象后 %d 行（收敛 %.0f%%）"
+          % (n_raw, n_kept, 100 * (1 - n_kept / max(n_raw, 1))))
+    empty = [k for k, v in kept.items() if not any(g for _, g in v)]
+    assert not empty, "这些英雄全程没有一件装备，八成是列定位错了：%s" % empty
+    return hp, combat, wards, vis, kept
 
 
 binary = dota_replay.tracks_binary()

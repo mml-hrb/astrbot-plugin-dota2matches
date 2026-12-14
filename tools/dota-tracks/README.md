@@ -1,18 +1,19 @@
-# dota-tracks —— 轨迹导出器（替代 Java Fine）
+# dota-tracks —— 录像解析器（替代 Java 的 Snap/Dump/Eco/Fine）
 
-从 Dota 2 录像（`.dem`）导出英雄逐 tick 状态，输出与 Java `Fine.class` 的
-`fine.csv` **完全同格式**，因此 `dota_fight_html.read_fine()` 不需要任何改动。
+从 Dota 2 录像（`.dem`）一次导出全部解析产物：逐帧状态、血量/装备快照、眼位、
+战斗日志、团队视野。产物与 Java 四个 class 的格式一致，因此
+`dota_fight_html.read_fine()` / `dota_replay_parse.*` 不需要改动。
 
 ## 为什么有这个东西
 
-原先团战回放依赖 Java：
+原先团战复盘与战报都依赖 Java：
 
 - 需要 JRE（`openjdk-21-jre-headless`，约 159 MB）
 - 需要手动把 `classes/` 与 `lib/` 放进引擎目录，其中 `Fine.class` 还得自己找
 - 插件市场安装的用户基本配不起来
 
 本工具用 Rust 写（[gem](https://pypi.org/project/gem-dota/) 的 `gem-core` 解析内核），
-编译成**静态单文件**，用户端零配置。
+编译成**静态单文件**，用户端零配置：不需要 JRE，不需要引擎目录，不需要 `classes/`。
 
 ## 二进制
 
@@ -36,22 +37,27 @@
 ## 用法
 
 ```bash
-dota-tracks <demo> [stride_ticks=1] [--out 目录]
+dota-tracks <demo> [stride_ticks=1] [--out 目录] [--no-fine]
 ```
 
 `stride_ticks` 是最小采样间隔（tick）。实测录像的 tick 增量为 2，
 所以 `stride=1` 得到 **1/15 秒**，`stride=3` 得到约 0.13 秒（Java Fine 是 0.1 秒）。
 
+`--no-fine`：跳过逐帧导出，**不创建 `fine.csv`**。只看战报时用它省 80 MB
+（实测 9.1 秒 → 7.3 秒、167 MB → 108 MB）。留一个空的 `fine.csv` 会让缓存逻辑
+以为已有逐帧数据，之后要看回放时永远不会自动补，所以必须是「不创建」而不是「创建空文件」。
+
 两种输出：
 
 - **不给 `--out`**：stdout 出一份 `fine.csv`，`t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y`。
   插件走的就是这条路（`run_tracks`），前端 `read_fine` 零改动。
-- **给 `--out 目录`**：一次解析写出四个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
+- **给 `--out 目录`**：一次解析写出六个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
 
   | 文件 | 内容 | 采样 |
   |---|---|---|
   | `fine.csv` | 逐帧状态 | 按 `stride` |
   | `hp.csv` | 状态快照（带实体句柄，含幻象） | 每 63 tick = 2.1 秒 |
+  | `items.csv` | 装备栏快照（带实体句柄，含幻象） | 同上 |
   | `ward.csv` | 眼位 | 事件触发 |
   | `combat.jsonl` | 战斗日志 | 事件触发 |
   | `visibility.csv` | **团队视野掩码**：谁被对面看见了 | 状态变化时 |
@@ -102,6 +108,23 @@ t,player_id,hero,entity_index,entity_serial,radiant,dire
 玩家卡树的视野变化没这么快，这是掩码逐包更新的抖动。分析层
 `dota_replay_parse._VIS_MIN_HOLD`（1.5 秒）负责滤掉它 ——
 不滤会把「暴露 3 次」写成「暴露 25 次」，一次绕后说成一直在明处。
+
+### `items.csv` 写的是物品类名，不是 key
+
+```
+t,pid,handle,hero,item1,...,item9
+106.6,1,1341,CDOTA_Unit_Hero_Rubick,CDOTA_Item_Tango,CDOTA_Item_Observer_Ward,...
+```
+
+导出端只给**实体类名**，不用 Java 那种 `blinkdagger` / `blade_mail` 混写的 key。
+转换在分析层 `_item_key()` 做（去 `CDOTA_Item_` 前缀 + 转小写），
+因为那边才有中文名表、`_normalize_item_key` 和旧名别名。
+下划线**保留到 `_normalize_item_key` 才抹** —— 提前抹会让 `blade_mail` 和
+`blademail` 的差别提前消失，别名表就查不到了。
+
+`handle` 列与 `hp.csv` 同义：幻象也是 `CDOTA_Unit_Hero_*`，装备栏空或复制，
+一场齐天大圣能刷出两万多行。分析层 `main_hero_handles()`（判据与血量表完全一致）
+用它剔掉幻象，只留本体。
 
 ## 与 Java Fine 的差异（实测，同场 9079515339）
 
