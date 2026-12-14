@@ -8268,6 +8268,11 @@ class Dota2Plugin(Star):
             ward_path, float(offsets.get("demo_to_combatlog") or 0)
             - float(offsets.get("combatlog_to_match") or 0)
         )
+        # 敌方视野掩码。这是「他有没有被对面看见」，和上面的眼位是两件事：
+        # 没插眼不等于看不见人（技能视野、兵线、塔位都算）。
+        # 老解析产物里没有这个文件，缺了整段不出现，不能拿眼位去顶替。
+        vision = dota_replay_parse.read_visibility(
+            os.path.join(workdir, "visibility.csv"))
 
         npc_label: dict[str, str] = {}
         npc_by_hero: dict[int, str] = {}
@@ -8351,6 +8356,7 @@ class Dota2Plugin(Star):
             item_resolve=_item_resolve,
             aghs=aghs,
             illusions=illusions,
+            vision=vision,
             focus_account_ids=focus_ids,
             density=density,
         )

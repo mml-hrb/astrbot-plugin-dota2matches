@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use gem_core::replay::{Replay, ReplayObserver, parse_replay_file};
+use gem_core::collectors::EntityCollectors;
+use gem_core::replay::{EntityReplayState, Replay, ReplayObserver, parse_replay_file};
 use gem_core::schema::{FieldPath, FieldValue, SendTableSchema};
 use gem_core::state::combat_log::CombatLogEntry;
 use gem_core::state::entities::{Entity, EntityOp, resolve_field};
@@ -154,6 +155,9 @@ struct Tracks {
     wards: HashMap<u32, WardRow>,
     ward_paths: HashMap<Option<u32>, WardPaths>,
     combat: Vec<CombatRow>,
+    /// gem 自带的采集器，只为了 `visibility`（团队视野掩码）。
+    /// 它的方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。
+    collectors: Option<EntityCollectors>,
 }
 
 /// 解析结束后补等级：英雄实体上 m_nCurrentLevel 读出来是 0，
@@ -294,13 +298,56 @@ impl Tracks {
             wards: HashMap::new(),
             ward_paths: HashMap::new(),
             combat: Vec::new(),
+            // catalog 只影响 draft 段的英雄名，我们不用；换 60 tick 的信使采样间隔。
+            collectors: Some(EntityCollectors::new(std::iter::empty(), 60)),
         }
     }
 }
 
 impl ReplayObserver for Tracks {
+    fn on_schema(&mut self, schema: &SendTableSchema) {
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_schema(schema);
+        }
+    }
+
+    /// 框架只走 `on_entity_in_replay`（它不会自己再调 `on_entity`），所以这里
+    /// 必须把实体同时喂给两个消费方：gem 的采集器（视野靠它）和我们自己。
+    fn on_entity_in_replay(
+        &mut self,
+        state: EntityReplayState<'_>,
+        entity: &Entity,
+        op: EntityOp,
+        displaced: Option<Box<Entity>>,
+    ) {
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_entity_in_replay(
+                EntityReplayState {
+                    tick: state.tick,
+                    clock: state.clock,
+                    manager: state.manager,
+                    string_tables: state.string_tables,
+                },
+                entity,
+                op,
+                displaced,
+            );
+        }
+        self.on_entity(state.tick, state.manager.schema(), entity, op);
+    }
+
+    /// 视野掩码是逐包的，采集器在包末才结算（`Timeline::flush`）。
+    fn on_packet_end(&mut self, replay: &Replay) {
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_packet_end(replay);
+        }
+    }
+
     fn on_tick_start(&mut self, replay: &Replay, net_tick: u32) {
         self.tick_seen.push(net_tick);
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_tick_start(replay, net_tick);
+        }
 
         // hp 快照：**全局对齐**，每 SNAPSHOT_TICKS 个 tick 把所有实体
         // （本体 + 幻象）的当前状态整体落盘一次。Java Snap 就是同一时刻
@@ -560,11 +607,24 @@ fn main() -> ExitCode {
 
     match out_dir {
         Some(dir) => {
-            if let Err(e) = write_all(&dir, &obs) {
+            // 视野：gem 的采集器在包末才结算，解析完一次性取出。
+            // 它的方法是 pub(super)，外部只能这样拿。
+            let visibility = obs
+                .collectors
+                .take()
+                .map(|c| c.finish_for_match(&replay).visibility);
+            if let Some(v) = &visibility {
+                eprintln!(
+                    "视野事件 {} 条（英雄），实体事件 {} 条",
+                    v.hero_events.len(),
+                    v.entity_events.len()
+                );
+            }
+            if let Err(e) = write_all(&dir, &obs, visibility.as_ref()) {
                 eprintln!("写入 {} 失败：{e}", dir.display());
                 return ExitCode::FAILURE;
             }
-            eprintln!("已写出 {} 下的 fine/hp/ward/combat", dir.display());
+            eprintln!("已写出 {} 下的 fine/hp/ward/combat/visibility", dir.display());
         }
         None => {
             // 不带 --out 时保持老行为：fine.csv 打到 stdout。
@@ -576,9 +636,13 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 一次遍历写全部产物。四个文件的列契约与 Java 的 Snap/Dump 一致，
+/// 一次遍历写全部产物。列契约与 Java 的 Snap/Dump 一致，
 /// 下游 `dota_replay_parse` / `dota_fight_html` 不需要区分来源。
-fn write_all(dir: &std::path::Path, obs: &Tracks) -> std::io::Result<()> {
+fn write_all(
+    dir: &std::path::Path,
+    obs: &Tracks,
+    vis: Option<&gem_core::collectors::VisibilityRecords>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut f = BufWriter::new(std::fs::File::create(dir.join("fine.csv"))?);
     write_fine(&mut f, obs);
@@ -592,6 +656,11 @@ fn write_all(dir: &std::path::Path, obs: &Tracks) -> std::io::Result<()> {
     let mut f = BufWriter::new(std::fs::File::create(dir.join("combat.jsonl"))?);
     write_combat(&mut f, obs);
     f.flush()?;
+    if let Some(v) = vis {
+        let mut f = BufWriter::new(std::fs::File::create(dir.join("visibility.csv"))?);
+        write_visibility(&mut f, v);
+        f.flush()?;
+    }
     Ok(())
 }
 
@@ -661,6 +730,32 @@ fn write_wards(w: &mut impl Write, obs: &Tracks) {
 
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// `visibility.csv`：`t,player_id,hero,entity_index,entity_serial,radiant,dire`。
+///
+/// 一行 = 某个英雄的可见状态**发生了变化**，不是逐 tick 采样：gem 的
+/// `Timeline::flush` 只在 `before != after` 时才记一条，所以整场只有几千行。
+///
+/// `radiant` / `dire` 分别是「这一位在天辉视野掩码里」和「在夜魇视野掩码里」的
+/// 状态（`visible` / `hidden` / `unknown`）。**要判断「他有没有被敌方看见」，
+/// 必须按他的队伍取对面那一列**：天辉英雄看 `dire`，夜魇英雄看 `radiant`。
+/// 导出端不做这个换算 —— 换算写死了，遇到非 10 人局或换边就全反。
+fn write_visibility(w: &mut impl Write, v: &gem_core::collectors::VisibilityRecords) {
+    let _ = writeln!(w, "t,player_id,hero,entity_index,entity_serial,radiant,dire");
+    for e in &v.hero_events {
+        let _ = writeln!(
+            w,
+            "{:.2},{},{},{},{},{},{}",
+            f64::from(e.tick) / TICKS_PER_SECOND,
+            e.player_id,
+            &*e.hero_name,
+            e.entity_index,
+            e.entity_serial,
+            e.radiant_state.as_str(),
+            e.dire_state.as_str(),
+        );
+    }
 }
 
 /// 与 Dump.class 的 combat.jsonl 同字段。只写下游真正读的那几个，少写少错。

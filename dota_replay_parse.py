@@ -570,6 +570,90 @@ def _death_span(seq: list[tuple], idx: int) -> tuple[float, float | None]:
 
 
 # ======================================================================
+# 视野：谁被对面看见了
+# ======================================================================
+
+
+def read_visibility(path: str) -> list[dict]:
+    """读 ``visibility.csv``：英雄「是否被敌方看见」发生变化的事件。
+
+    每行 ``t, player_id, hero, entity_index, entity_serial, radiant, dire``。
+
+    ``radiant`` / ``dire`` 是这一位**在天辉 / 夜魇视野掩码里的状态**
+    （``visible`` / ``hidden`` / ``unknown``）。参照物是**观察方队伍**，
+    不是这个英雄自己的队伍。
+
+    **导出端故意不换算成「是否被敌方看见」**：队伍与列的对应关系一旦写死在
+    汇出那一刻，遇到换边、非 10 人局、或某个玩家中途离座就整个反过来，
+    而且反了不会有任何报错。这里按 ``player_id`` 判队伍再取**对面**那一列：
+    0–4 天辉看 ``dire``，5–9 夜魇看 ``radiant``。
+
+    返回按时间升序的 ``[{t, npc, team, sees}]``，``t`` 是 **demo 时间**；
+    ``sees=True`` 表示此刻他**在敌方视野里**。``unknown`` 的行直接跳过 ——
+    那是录像里这一位缺数据，不是「看不见」，混进 false 会造出假的「绕后」。
+
+    ⚠️ 这是**事件流**不是逐帧采样：只有状态变化才有一行。所以「某时刻他可见吗」
+    必须往前找最近一条，不能按相等时刻去查。
+    """
+    out: list[dict] = []
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.strip().split(",")
+            if len(parts) < 7 or parts[0] == "t":
+                continue
+            try:
+                when = float(parts[0])
+                pid = int(parts[1])
+            except ValueError:
+                continue
+            state = parts[6] if pid < 5 else parts[5]
+            if state not in ("visible", "hidden"):
+                continue
+            out.append({
+                "t": when,
+                "npc": canon_npc(parts[2]),
+                "team": 0 if pid < 5 else 1,
+                "sees": state == "visible",
+            })
+    out.sort(key=lambda r: r["t"])
+    return out
+
+
+#: 视野状态至少要维持这么久才算「真的变了」。
+#:
+#: 原始事件流在亚秒尺度上是抖的：实测同一个 `entity_serial`（没有重建）里
+#: **45% 的翻转间隔不到 1 秒**，成对出现（visible 0.2 秒又翻回 hidden）。
+#: 玩家卡树的视野变化没这么快，这是掩码逐包更新的噪声。
+#: 不滤会把「暴露 3 次」写成「暴露 25 次」，把一次绕后说成一直在明处。
+_VIS_MIN_HOLD = 1.5
+
+
+def visibility_at(events: list[dict], npc: str, when: float) -> bool | None:
+    """``when`` 那一刻这个英雄在不在敌方视野里；没有更早的记录时返回 ``None``。
+
+    ``None`` 与 ``False`` 必须分开：「还没进过视野」和「在雾里」是两件事，
+    混成一个值会把「录像开头没数据」写成「他一直在绕后」。
+
+    判据带抖动过滤：刚刚（不足 :data:`_VIS_MIN_HOLD`）翻过的那一次不算数，
+    继续往前找最近一个站得住的状态。否则查询点正好落在一个 0.2 秒的噪声
+    窗口里，结论就跟着噪声走。
+    """
+    hit = None
+    settled = None
+    for ev in events:
+        if ev["t"] > when:
+            break
+        if ev["npc"] != npc:
+            continue
+        hit = ev["sees"]
+        if when - ev["t"] >= _VIS_MIN_HOLD:
+            settled = ev["sees"]
+    return settled if settled is not None else hit
+
+
+# ======================================================================
 # A 杖祝福：谁在什么时候有了它
 # ======================================================================
 
@@ -1511,6 +1595,7 @@ def build_fight_block(
     item_resolve: Callable[[str], str | None] | None = None,
     aghs: dict[str, list[tuple[float, str, str]]] | None = None,
     illusions: dict[str, list[tuple[float, float | None]]] | None = None,
+    vision: list[dict] | None = None,
     focus_account_ids: Iterable[Any] | None = None,
     density: str = "full",
 ) -> str:
@@ -1540,6 +1625,10 @@ def build_fight_block(
     进而把「死了还在输出」编成「买活」。
     ``illusions`` 是 :func:`read_illusions` 的结果，用来把「本体已死、
     幻象还在场上打」这件事写清楚，而不是把幻象的战绩当成尸体在动。
+
+    ``vision`` 是 :func:`read_visibility` 的结果（团队视野掩码事件），
+    用来回答「他是被看着走过来的，还是从视野外突然出现的」。不给就整段不出现
+    —— 没有这份数据的局不要凭空补一句「视野不好」，那是最容易编的一类废话。
 
     ``focus_account_ids`` 是主视角玩家的 ``account_id``（可多位）：只用于在
     开头的「十人名单」里标一个「（焦点）」。这个块的其他段落全部按英雄列，
@@ -2041,9 +2130,11 @@ def build_fight_block(
         if parts:
             lines.append("%s %s" % (_clock(mt), " ".join(parts)))
 
-    # ---- 视野 ----
+    # ---- 眼位 ----
+    # 原来这段叫「视野」，但它给的只是守卫的位置与存活时间。真正的视野
+    # （这一位在不在对面掩码里）来自另一份数据，见下面那段。
     lines.append("")
-    lines.append("=== 视野（团战中心 4500 码以内）===")
+    lines.append("=== 眼位（团战中心 4500 码以内）===")
     shown = []
     center = _fight_center(hp_series, t0, t1, demo_to_match)
     for w in wards:
@@ -2056,6 +2147,77 @@ def build_fight_block(
         lines.append("%s %s 放下%s（%.0f,%.0f），距中心 %.0f 码" % (
             _clock(w["born"]), w["team"], w["kind"], w["x"], w["y"], dist))
     lines.append("（守卫进迷雾会从录像里消失，「消失」不等于「被反」，只能当地理参考）")
+
+    # ---- 敌方视野 ----
+    #
+    # 这一段回答的是「为什么这波能打 / 打不了」里最容易被空口猜的那半：
+    # 他是被看着走过来的，还是从视野外突然出现的。
+    #
+    # 判据来自录像的团队视野掩码（可见/不可见），不是眼位数量 ——
+    # 「没插眼」不等于「看不见人」，技能的视野、兵线、塔的视野都算。
+    if vision:
+        lines.append("")
+        lines.append("=== 敌方视野（谁被对面看见）===")
+        # 开打那一刻：往前找最近一条状态。
+        opening_vis, opening_hid, opening_unknown = [], [], []
+        for npc in hp_series:
+            at = visibility_at(vision, npc, t0 - demo_to_match)
+            if at is None:
+                opening_unknown.append(name_of(npc))
+            elif at:
+                opening_vis.append(name_of(npc))
+            else:
+                opening_hid.append(name_of(npc))
+        if opening_vis:
+            lines.append("%s 开打时已被看见：%s" % (_clock(t0), "、".join(opening_vis)))
+        if opening_hid:
+            lines.append("%s 开打时在视野外：%s" % (_clock(t0), "、".join(opening_hid)))
+        if opening_unknown:
+            lines.append("（%s 此前没有视野记录，不作判断）" % "、".join(opening_unknown))
+
+        # 窗口内「从不可见变可见」的次数 —— 那就是暴露了几次。
+        # 只看站得住的可见段：紧跟着就在 _VIS_MIN_HOLD 内翻回去的，是掩码噪声。
+        by_npc: dict[str, list[dict]] = {}
+        for ev in vision:
+            by_npc.setdefault(ev["npc"], []).append(ev)
+        exposed: dict[str, list[float]] = {}
+        for npc, evs in by_npc.items():
+            for i, ev in enumerate(evs):
+                if not ev["sees"]:
+                    continue
+                nxt = evs[i + 1]["t"] if i + 1 < len(evs) else None
+                if nxt is not None and nxt - ev["t"] < _VIS_MIN_HOLD:
+                    continue
+                mt = ev["t"] + demo_to_match
+                if t0 <= mt <= t1:
+                    exposed.setdefault(npc, []).append(mt)
+        if exposed:
+            rows = []
+            for npc, times in exposed.items():
+                rows.append("%s %d 次（首次 %s）"
+                            % (name_of(npc), len(times), _clock(times[0])))
+            lines.append("窗口内暴露（从视野外变成被看见）：" + "、".join(rows))
+
+        # 阵亡那一刻是不是被看着 —— 被先手与走出视野外被抓，是两种失误。
+        deaths = []
+        for npc, hp_rows in hp_series.items():
+            seq = sorted(hp_rows, key=lambda r: r[0])
+            dead_at = None
+            for row in seq:
+                mt = row[0] + demo_to_match
+                if row[6] == 0 and dead_at is None:
+                    dead_at = mt
+                elif row[6] == 1 and dead_at is not None:
+                    if t0 <= dead_at <= t1:
+                        at = visibility_at(vision, npc, dead_at - demo_to_match)
+                        if at is not None:
+                            deaths.append((dead_at, name_of(npc), at))
+                    dead_at = None
+        for mt, who, at in sorted(deaths):
+            lines.append("%s %s 阵亡（%s）"
+                         % (_clock(mt), who,
+                            "阵亡时在敌方视野内" if at else "阵亡时已脱离敌方视野"))
+
     return "\n".join(lines)
 
 

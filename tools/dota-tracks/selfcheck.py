@@ -47,7 +47,7 @@ def check_all(binary):
     """全量路径：四个产物。"""
     subprocess.run([binary, DEM, str(STRIDE), "--out", WORK], check=True,
                    stdout=subprocess.DEVNULL)
-    for name in ("fine.csv", "hp.csv", "ward.csv", "combat.jsonl"):
+    for name in ("fine.csv", "hp.csv", "ward.csv", "combat.jsonl", "visibility.csv"):
         p = os.path.join(WORK, name)
         assert os.path.exists(p), "缺产物 %s" % name
         print("  %-14s %6d KB" % (name, os.path.getsize(p) // 1024))
@@ -79,7 +79,17 @@ def check_all(binary):
     wards = P.read_wards(os.path.join(WORK, "ward.csv"), 0.0)
     combat = P._read_combat(os.path.join(WORK, "combat.jsonl"))
     print("  ward %d 条 | combat %d 条" % (len(wards), len(combat)))
-    return hp, combat, wards
+
+    # 视野：事件流不是采样，检查「十人都有、状态只有两种」即可。
+    # 没有任何事件说明掩码没取到 —— 那一段在数据块里会整段消失，必须显式报错。
+    vis = P.read_visibility(os.path.join(WORK, "visibility.csv"))
+    assert vis, "visibility.csv 没有可用事件（{t, hero, sees}），视野段会整段缺失"
+    heroes = {v["npc"] for v in vis}
+    assert len(heroes) == 10, "视野只覆盖 %d 个英雄" % len(heroes)
+    seen = sum(1 for v in vis if v["sees"])
+    print("  visibility %d 条事件，%d 个英雄，被看见 %d / 不在视野 %d"
+          % (len(vis), len(heroes), seen, len(vis) - seen))
+    return hp, combat, wards, vis
 
 
 binary = dota_replay.tracks_binary()

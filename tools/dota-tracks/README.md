@@ -18,15 +18,20 @@
 
 | 平台 | 文件 | 大小 | 链接方式 |
 |---|---|---|---|
-| Linux x86_64 | `bin/dota-tracks-linux-x64` | 877,280 B | `static-pie`（musl），`ldd` = `statically linked` |
-| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 734,720 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
+| Linux x86_64 | `bin/dota-tracks-linux-x64` | 1,258,240 B | `static-pie`（musl），`ldd` = `statically linked` |
+| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 1,123,328 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
 
 两个都是 `panic=abort + lto + strip`，没有任何第三方运行库。
+（接视野之前是 877 KB / 735 KB；涨的是 gem 的 `EntityCollectors`，
+它的 `visibility` 方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。）
 
 已验证：
 
 - Linux 版在 `alpine`（无 glibc）容器里可直接运行
 - Windows 版在 Windows 上对真实 `.dem` 跑通（177,550 行 / 0.67 s）
+
+代价：一次解析从 4.9 秒涨到 **9.1 秒**，峰值内存 149 → 167 MB
+（60 MB dem、stride=2、五个产物全出）。团战复盘是离线任务，这个量级没问题。
 
 ## 用法
 
@@ -49,6 +54,7 @@ dota-tracks <demo> [stride_ticks=1] [--out 目录]
   | `hp.csv` | 状态快照（带实体句柄，含幻象） | 每 63 tick = 2.1 秒 |
   | `ward.csv` | 眼位 | 事件触发 |
   | `combat.jsonl` | 战斗日志 | 事件触发 |
+  | `visibility.csv` | **团队视野掩码**：谁被对面看见了 | 状态变化时 |
 
 - stderr：诊断信息（耗时、tick 间隔分布、幻象数量）
 
@@ -75,6 +81,27 @@ dota-tracks <demo> [stride_ticks=1] [--out 目录]
 每行只剩三四个英雄（读起来像有人掉线）。间隔判据用「与上次相差」而不是
 `net_tick % 63 == 0` —— 录像 tick 增量是 2，全是偶数的序列碰不到奇数模数，
 采样率会莫名掉一半。
+
+### `visibility.csv` 的两列是「观察方」，不是「他自己的队伍」
+
+```
+t,player_id,hero,entity_index,entity_serial,radiant,dire
+86.33,3,npc_dota_hero_jakiro,1459,730,visible,hidden
+```
+
+`radiant` / `dire` 是这一位**在天辉 / 夜魇视野掩码里的状态**。上面这行
+（`player_id=3`，天辉）表示：自己队伍看得见他，夜魇看不见。
+
+**要回答「他有没有被敌方看见」，必须按他的队伍取对面那一列** ——
+0–4 天辉看 `dire`，5–9 夜魇看 `radiant`。这个换算**故意不放在导出端**：
+写死在汇出那一刻，遇到换边、非十人局、或某个玩家中途离座就整个反过来，
+而且反了不会有任何报错。
+
+这份数据还有一层噪声要处理：实测同一 `entity_serial`（实体没重建）里
+**45% 的翻转间隔不到 1 秒**，成对出现（visible 0.2 秒又翻回 hidden）。
+玩家卡树的视野变化没这么快，这是掩码逐包更新的抖动。分析层
+`dota_replay_parse._VIS_MIN_HOLD`（1.5 秒）负责滤掉它 ——
+不滤会把「暴露 3 次」写成「暴露 25 次」，一次绕后说成一直在明处。
 
 ## 与 Java Fine 的差异（实测，同场 9079515339）
 
