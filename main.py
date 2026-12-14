@@ -1650,6 +1650,41 @@ class Dota2Plugin(Star):
             ok, note = False, f"任务异常退出：{e}"
         self._jobs.finish(ok=ok, note=note if ok else "", error="" if ok else note)
 
+    async def _ensure_local_replay(self, match: dict, match_id: int) -> bool:
+        """Prepare local DEM artifacts without waiting for OpenDota parsing."""
+        engine = self._replay_engine_dir()
+        workdir = os.path.join(engine, "replays", str(match_id))
+        os.makedirs(workdir, exist_ok=True)
+        required = ("combat.jsonl", "hp.csv", "items.csv", "econ.csv")
+        if all(os.path.isfile(os.path.join(workdir, name)) and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required):
+            return True
+        url = await self._match_replay_url(match, match_id)
+        if not url:
+            logger.warning(f"[dota2] 比赛 {match_id} 没有可用 replay URL，跳过本地 DEM 解析")
+            return False
+        demo = os.path.join(workdir, "m.dem")
+        packed = os.path.join(workdir, "m.dem.bz2")
+        if not os.path.exists(demo):
+            await dota_replay_parse.download_replay(url, packed)
+            dota_replay_parse.unpack_replay(packed, demo)
+            try:
+                os.remove(packed)
+            except OSError:
+                pass
+        tracks = dota_replay.tracks_binary()
+        if tracks:
+            await dota_replay_parse.run_tracks_all(tracks, demo, workdir, stride=2, skip_fine=True)
+        else:
+            java = self._replay_runtime().java
+            await dota_replay_parse.run_java(java, engine, "Snap", [demo, os.path.join(workdir, "hp.csv"), os.path.join(workdir, "ward.csv")])
+            await dota_replay_parse.run_java(java, engine, "Dump", [demo, os.path.join(workdir, "combat.jsonl")])
+            await dota_replay_parse.run_java(java, engine, "Eco", [demo, os.path.join(workdir, "items.csv")])
+        try:
+            os.remove(demo)
+        except OSError:
+            pass
+        return all(os.path.isfile(os.path.join(workdir, name)) for name in required)
+
     async def _parse_and_analyze_body(
         self,
         *,
@@ -1672,6 +1707,23 @@ class Dota2Plugin(Star):
         Returns:
             ``(是否给用户交付了东西, 说明)``。说明只用于台账，不是给用户看的正文。
         """
+        # Local DEM is authoritative; OpenDota's asynchronous parse queue is no
+        # longer a prerequisite for replay-backed reports.
+        self._jobs.stage("正在下载并解析本地 DEM")
+        try:
+            local_ok = await self._ensure_local_replay({"match_id": match_id}, match_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[dota2] 本地 DEM 解析失败，回退旧解析等待流程：{exc}")
+            local_ok = False
+        if local_ok:
+            try:
+                match = await self.api.get_match(match_id)
+            except Exception:
+                match = {"match_id": match_id, "players": []}
+            return await self._analyze_match_data(umo=umo, match_id=match_id,
+                                                  match=match, focus_ids=focus_ids,
+                                                  focus_names=focus_names)
+
         options = self._parse_wait_options()
         interval = int(options["check_interval"])
         timeout = int(options["timeout"])
@@ -1906,6 +1958,10 @@ class Dota2Plugin(Star):
             heroes, items = {}, {}
 
         focus_ids = [int(i) for i in (focus_ids or []) if int(i or 0)]
+        # The bundled dota-tracks parser is the authoritative source for
+        # economy/CS/net-worth facts. Attach its latest snapshots before the
+        # prompt is built; OpenDota parsed-match fields remain optional fallback.
+        self._attach_dem_econ(match, match_id)
         self._jobs.stage("正在整理这一场的数据并拼提示词")
         headline, prompt = await self._build_match_prompt(
             match=match,
@@ -1944,6 +2000,34 @@ class Dota2Plugin(Star):
         # 同上：裸循环换成统一分块出口（逐块隔离 + 带块号的日志）。
         await self._send_chunked(umo, note, label="说明")
         return False, "模型没出正文，已发失败说明"
+
+    def _attach_dem_econ(self, match: dict, match_id: int) -> None:
+        """Merge cached econ.csv facts into match player rows without network calls."""
+        workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
+        path = os.path.join(workdir, "econ.csv")
+        rows = dota_replay_parse.read_econ(path)
+        if not rows:
+            return
+        facts = dota_replay_parse.aggregate_econ(rows, duration=match.get("duration"))
+        players = [p for p in match.get("players") or [] if isinstance(p, dict)]
+        by_pid = facts["players"]
+        for player in players:
+            pid = player.get("player_slot")
+            try:
+                pid = int(pid) if int(pid) < 128 else int(pid) - 128
+            except (TypeError, ValueError):
+                continue
+            row = by_pid.get(pid)
+            if not row:
+                continue
+            for source, target in (("nw", "net_worth"), ("last_hits", "last_hits"),
+                                   ("denies", "denies"), ("kills", "kills"),
+                                   ("deaths", "deaths"), ("assists", "assists"),
+                                   ("gpm", "gold_per_min"), ("xpm", "xp_per_min")):
+                if row.get(source) is not None:
+                    player[target] = row[source]
+            player["dem_econ_source"] = "econ.csv"
+            player["dem_econ_quality"] = row.get("xpm_quality", "derived")
 
     async def _generate_report_for_umo(self, umo: str, prompt: str) -> str | None:
         """在指定会话下调用大模型生成报告（供后台任务使用）。"""
@@ -8126,6 +8210,7 @@ class Dota2Plugin(Star):
         hp_path = os.path.join(workdir, "hp.csv")
         ward_path = os.path.join(workdir, "ward.csv")
         items_path = os.path.join(workdir, "items.csv")
+        econ_path = os.path.join(workdir, "econ.csv")
         fine_path = os.path.join(workdir, "fine.csv")
 
         # 产物格式会随版本变（例如 hp.csv 后来才加了「复活时刻」这一列）。
@@ -8176,7 +8261,7 @@ class Dota2Plugin(Star):
 
         if for_report and not all(
             os.path.isfile(path) and os.path.getsize(path) > 0
-            for path in (combat_path, hp_path, items_path)
+            for path in (combat_path, hp_path, items_path, econ_path)
         ):
             # 不信任上次中断留下的 combat 半成品。
             if os.path.exists(combat_path):

@@ -732,6 +732,56 @@ def _death_span(seq: list[tuple], idx: int) -> tuple[float, float | None]:
 # ======================================================================
 
 
+def read_econ(path: str) -> list[dict]:
+    """Read dota-tracks econ.csv snapshots with explicit nullable game_t."""
+    import csv
+    columns = ("t", "game_t", "tick", "pid", "team", "team_slot", "nw", "earned_gold", "earned_xp", "last_hits", "denies", "reliable", "unreliable", "gold_spent_buyback", "creep_gold", "hero_gold", "neutral_gold", "building_gold", "other_gold", "comeback_gold", "gold", "kills", "deaths", "assists", "streak")
+    rows: list[dict] = []
+    if not os.path.exists(path):
+        return rows
+    with open(path, newline="", encoding="utf-8") as fh:
+        for raw in csv.DictReader(fh):
+            if not raw or not raw.get("pid"):
+                continue
+            try:
+                row = {k: (float(raw[k]) if k == "game_t" and raw.get(k) else int(raw[k]) if k not in ("t", "game_t") else float(raw[k])) for k in columns}
+            except (KeyError, TypeError, ValueError):
+                continue
+            rows.append(row)
+    rows.sort(key=lambda r: (float(r["t"]), int(r["pid"])))
+    return rows
+
+
+def aggregate_econ(rows: list[dict], *, duration: float | None = None) -> dict:
+    """Collapse econ snapshots to OpenDota-like player facts and curves."""
+    latest: dict[int, dict] = {}
+    curves: dict[str, dict[int, list[tuple[float, int | float]]]] = {k: {} for k in ("nw", "earned_gold", "earned_xp", "last_hits", "denies", "gold")}
+    team_snapshots: dict[tuple[float, str], dict[int, int]] = {}
+    for row in rows:
+        pid = int(row["pid"])
+        latest[pid] = row
+        game_t = row.get("game_t")
+        if game_t is None:
+            continue
+        for field in curves:
+            curves[field].setdefault(pid, []).append((float(game_t), row[field]))
+        team_snapshots.setdefault((float(game_t), str(row["team"])), {})[pid] = int(row["nw"])
+    players: dict[int, dict] = {}
+    for pid, row in latest.items():
+        gt = row.get("game_t")
+        minutes = float(gt) / 60 if gt else None
+        out = dict(row)
+        out.update({"gpm": round(row["earned_gold"] / minutes, 1) if minutes else None,
+                    "xpm": round(row["earned_xp"] / minutes, 1) if minutes else None,
+                    "xpm_quality": "capped_at_level_30" if row["earned_xp"] >= 64400 else "derived",
+                    "source": "dem.econ.csv"})
+        players[pid] = out
+    return {"players": players, "latest": latest, "curves": curves,
+            "team_net_worth_curve": [{"game_t": t, "team": team, "net_worth": sum(v.values())}
+                                     for (t, team), v in sorted(team_snapshots.items())],
+            "sample_count": len(rows), "missing_game_t": sum(1 for r in rows if r.get("game_t") is None)}
+
+
 def read_visibility(path: str) -> list[dict]:
     """读 ``visibility.csv``：英雄「是否被敌方看见」发生变化的事件。
 
