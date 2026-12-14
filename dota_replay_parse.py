@@ -170,6 +170,14 @@ async def run_tracks(
     """
     proc = None
     err = b""
+    # 执行位兜底：从 zip 解压、或某些 git 客户端检出时，二进制常常丢掉 x 位
+    # （仓库里首次提交记成了 100644）。现场补一次，比让用户看到
+    # `Permission denied` 却不知道要 chmod 好。
+    if os.name != "nt" and not os.access(binary, os.X_OK):
+        try:
+            os.chmod(binary, 0o755)
+        except OSError:
+            pass
     with open(dest, "wb") as fh:
         try:
             proc = await asyncio.create_subprocess_exec(
