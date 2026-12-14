@@ -143,6 +143,65 @@ async def run_java(
     return text
 
 
+#: 内置轨迹导出器的超时。实测 60 MB dem / 102 万行约 4.3 秒，留足余量。
+TRACKS_TIMEOUT = 180.0
+
+
+async def run_tracks(
+    binary: str,
+    demo: str,
+    dest: str,
+    *,
+    stride: int = 1,
+    timeout: float = TRACKS_TIMEOUT,
+) -> None:
+    """跑内置 ``dota-tracks``，把 stdout 直接写成 ``fine.csv``。
+
+    输出与 Java ``Fine`` 完全同格式（见 ``tools/dota-tracks/README.md``），
+    所以下游 :mod:`dota_fight_html` 不需要知道用的是哪一个。
+    它替代的是「多跑一次 JVM、多占 160 MB」那一步，**免 JRE**。
+
+    Args:
+        stride: 最小采样间隔（tick）。tick 增量实测为 2，所以 1 得到 1/15 秒；
+            Java ``Fine`` 是 0.1 秒，取 2 基本等价、行数还更少。
+
+    Raises:
+        ReplayError: 二进制起不来、超时，或退出码非零。
+    """
+    proc = None
+    err = b""
+    with open(dest, "wb") as fh:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary, demo, str(stride),
+                stdout=fh,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise ReplayError(
+                    f"逐帧导出超时（dota-tracks 超过 {int(timeout)} 秒）"
+                ) from exc
+        except FileNotFoundError as exc:
+            raise ReplayError(f"无法启动 dota-tracks：{binary}") from exc
+        finally:
+            # 同 run_java：热重载会 cancel 后台任务，残留进程会一直占内存。
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+        if proc is not None and proc.returncode != 0:
+            tail = "\n".join(
+                (err or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+            )
+            raise ReplayError(
+                f"逐帧导出失败（dota-tracks 退出码 {proc.returncode}）：{tail}"
+            )
+
+
 #: 胜率曲线的输出标记。``run_java`` 把 stderr 并进了 stdout，
 #: 不加标记的话 slf4j 的日志会和 JSON 混在一起。
 WIN_MARKER = "WINCHANCE:"

@@ -8203,8 +8203,8 @@ class Dota2Plugin(Star):
             await dota_replay_parse.run_java(java, engine, "Eco", [demo, items_path])
             # ---- Fine：0.1 秒逐帧状态，只给「团战回放 HTML」用 ----
             #
-            # Snap 的 hp.csv 是 2.1 秒一采，拿它渲染回放会一顿一顿；Fine 给
-            # 0.1 秒，位置才连续。代价是**多跑一次 JVM、多占 17 MB**。
+            # Snap 的 hp.csv 是 2.1 秒一采，拿它渲染回放会一顿一顿；逐帧导出给
+            # 1/15 秒，位置才连续。默认走内置 dota-tracks：静态二进制、不占 JVM。
             #
             # ⚠️ 三个必须守住的点：
             # 1. **只在引擎里有 Fine.class 时才跑**。插件市场装来的老部署可能
@@ -8212,17 +8212,24 @@ class Dota2Plugin(Star):
             # 2. **失败不能连累主链**。它是可选的，出任何错都只记日志，
             #    让 combat/hp 照常产出（否则「团战看不了」会升级成「复盘也没了」）。
             # 3. **必须在删 demo 之前跑**。demo 用完就删，之后再想补就要重下 37 MB。
-            if not for_report and dota_replay.has_fine_exporter(engine):
+            if not for_report:
+                # 优先用内置的 Rust 导出器（免 JRE）；老部署没有适用平台的二进制时
+                # 回退到引擎里的 Fine.class。两条都不可用才跳过这一步。
+                tracks = dota_replay.tracks_binary()
                 try:
-                    await dota_replay_parse.run_java(
-                        java, engine, "Fine", [demo, fine_path]
-                    )
+                    if tracks:
+                        await dota_replay_parse.run_tracks(tracks, demo, fine_path)
+                    elif dota_replay.has_fine_exporter(engine):
+                        await dota_replay_parse.run_java(
+                            java, engine, "Fine", [demo, fine_path]
+                        )
+                    else:
+                        logger.info(
+                            "[dota2] 没有可用的逐帧导出器（内置 dota-tracks 与 "
+                            "Fine.class 都缺失），跳过（团战回放不可用）"
+                        )
                 except Exception as e:  # noqa: BLE001 - 可选步骤，不能拖垮主链
-                    logger.warning(f"[dota2] Fine 逐帧导出失败（回放会退回无动画）：{e}")
-            else:
-                logger.info(
-                    "[dota2] 引擎没有 Fine.class，跳过逐帧导出（团战回放不可用）"
-                )
+                    logger.warning(f"[dota2] 逐帧导出失败（回放会退回无动画）：{e}")
             # demo 有 37 MB，产物只有 7 MB 左右。产物留着（同一场再分析不同波次
             # 不用重解析），demo 必须删 —— 否则每场都攒 37 MB，云端磁盘会满。
             try:

@@ -171,23 +171,49 @@ def check_runtime(engine_dir: str = "", java_path: str = "", keyword: str = "/d2
     return status
 
 
-def has_fine_exporter(engine_dir: str = "") -> bool:
-    """引擎里有没有 ``Fine``（0.1 秒逐帧状态导出器）。
+#: 内置的 Rust 轨迹导出器（替代 Java ``Fine``）。按平台各带一份，静态单文件。
+#: 它把 ``.dem`` 直接导成 ``fine.csv``，用户端不需要 JRE，也不需要放 ``classes/``。
+_TRACKS_BINARIES = {
+    "nt": "dota-tracks-windows-x64.exe",
+    "posix": "dota-tracks-linux-x64",
+}
 
-    单独一个函数而不是塞进 :func:`check_runtime` 的必需项，见那里的注释：
-    它只影响「团战发 HTML 回放」，不影响数据块与战报。
-    「有一份报告总比什么都没有好」——缺它时团战复盘要回退，不能连复盘都不给。
+
+def tracks_binary() -> str:
+    """返回内置 ``dota-tracks`` 的绝对路径；当前平台没有可用的返回空串。
+
+    源码与编译说明见 ``tools/dota-tracks/``。找不到时不报错 —— 调用方会
+    回退到引擎里的 ``Fine.class``，两条路都走不通才算「团战回放不可用」。
     """
+    name = _TRACKS_BINARIES["nt" if os.name == "nt" else "posix"]
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("bin", os.path.join("..", "bin"), os.path.join("..", "..", "bin")):
+        path = os.path.normpath(os.path.join(here, rel, name))
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def has_fine_exporter(engine_dir: str = "") -> bool:
+    """能不能产出 0.1 秒逐帧状态。
+
+    优先用插件**内置的 dota-tracks**（免 JRE）；只有在当前平台没有可用二进制时，
+    才回退到引擎里的 ``Fine.class``。单独一个函数而不是塞进 :func:`check_runtime`
+    的必需项，见那里的注释：它只影响「团战发 HTML 回放」，不影响数据块与战报。
+    """
+    if tracks_binary():
+        return True
     engine = (engine_dir or DEFAULT_ENGINE_DIR).strip()
     return os.path.isfile(os.path.join(engine, "classes", "Fine.class"))
 
 
-#: ``Fine`` 缺失时给用户看的安装说明。**与 :meth:`RuntimeStatus.describe` 同一口径**：
-#: 都是「把 class 放进引擎的 classes/」，不引入第二个环境概念。
+#: 两条路都缺失时给用户看的说明。**现在正常安装不再需要手动装任何东西** ——
+#: 只有非常见架构（如 ARM）才会走到这里。
 FINE_SETUP_HINT = (
-    "团战回放需要引擎里多一个 `classes/Fine.class`（0.1 秒逐帧状态导出器）。\n"
-    "请在录像引擎中安装与当前 Clarity 版本兼容的 Fine 导出器，放到引擎的 `classes/` 下。\n"
-    "当前插件仓库不包含 Fine.class；已有部署可沿用引擎中的导出器。\n"
+    "团战回放需要 0.1 秒逐帧状态导出器。\n"
+    "插件自带 dota-tracks（Linux x64 / Windows x64），但当前平台没有可用的二进制。\n"
+    "可选：① 在引擎 `classes/` 放 Fine.class；② 用 `tools/dota-tracks/` 自行编译后\n"
+    "把产物放到插件目录 `bin/` 下。\n"
     "装好后用 `/d2 团战 环境` 复查。"
 )
 
