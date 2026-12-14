@@ -1,0 +1,13 @@
+[package]
+name = "dota-tracks"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gem-core = { path = "../gem_dota-0.16.0/crates/gem-core" }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
