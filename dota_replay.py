@@ -122,42 +122,50 @@ def _java_works(java: str, timeout: float = 10.0) -> bool:
 def check_runtime(engine_dir: str = "", java_path: str = "", keyword: str = "/d2") -> RuntimeStatus:
     """检测录像解析能不能跑。
 
-    只做**便宜**的检查（文件存在 + ``java -version`` + import zstandard），
-    不真的解析一场录像 —— 那个要 20 多秒，不该藏在「预检」里。
+    分两级，取决于当前平台有没有内置导出器：
 
-    ⚠️ ``classes/Fine.class``（0.1 秒逐帧状态导出器）**不在必需项里**。
-    它是「团战复盘发 HTML 回放」专用的，缺了不影响单场复盘、战报、
-    数据块 —— 那些只走 Snap / Dump / Eco。把它列进 ``need`` 会让
-    已经能正常出报告的老用户忽然被判定成「环境不完整」，
-    从而连数据块都拿不到。需要它的调用方自己用
-    :func:`has_fine_exporter` 单独确认，见 ``dota_fight_html`` 那条链。
+    · **有内置 dota-tracks**（Linux / Windows x64）→ 解析链不依赖任何外部环境，
+      引擎目录缺什么、有没有 Java 都不影响。这是默认情况，也是市场用户
+      装完就能用的前提。
+    · **没有**（ARM、macOS 等）→ 回退 Java 路径，此时才检查引擎里的
+      Snap / Dump / Eco + jar，以及 JRE 是否可用。
+
+    ⚠️ ``classes/Fine.class`` **从不列入必需项**。它只给「团战复盘发 HTML 回放」
+    用，缺了不影响战报与数据块。需要它的调用方自己用
+    :func:`has_fine_exporter` 确认，见 ``dota_fight_html`` 那条链。
     """
     engine = (engine_dir or DEFAULT_ENGINE_DIR).strip()
     status = RuntimeStatus(engine=engine, keyword=keyword)
     status.detail.append(f"引擎目录：{engine}")
 
-    # 1) 解析引擎
-    need = {
-        "classes/Snap.class": "血量与眼位采样器",
-        "classes/Dump.class": "战斗日志导出器",
-        "classes/Eco.class": "装备快照导出器",
-        "lib/clarity-5.0.1.jar": "Clarity 录像解析库",
-    }
-    for rel, label in need.items():
-        if not os.path.isfile(os.path.join(engine, rel)):
-            status.problems.append(f"解析引擎缺文件：{rel}（{label}）")
-    if not os.path.isdir(os.path.join(engine, "lib")):
-        status.problems.append("解析引擎目录下没有 lib/（jar 依赖）")
-
-    # 2) Java
-    java = _resolve_java(engine, java_path)
-    if not java:
-        status.problems.append("找不到 Java 运行时（java / jre/bin/java 都没有）")
-    elif not _java_works(java):
-        status.problems.append(f"Java 存在但跑不起来：{java}（版本或架构不匹配）")
+    # 0) 内置导出器优先：它自带解析能力，**不需要引擎目录，也不需要 JRE**。
+    #    这一条是「市场装完就能用」的关键 —— 以前要用户装 159 MB 的 JRE、
+    #    再自己把四个 class 塞进 classes/，实际上没人配得起来。
+    if tracks_binary():
+        status.detail.append("解析器：内置 dota-tracks（静态单文件，免 JRE）")
     else:
-        status.java = java
-        status.detail.append(f"Java：{java}")
+        # 1) 解析引擎（只有回退到 Java 路径时才检查）
+        need = {
+            "classes/Snap.class": "血量与眼位采样器",
+            "classes/Dump.class": "战斗日志导出器",
+            "classes/Eco.class": "装备快照导出器",
+            "lib/clarity-5.0.1.jar": "Clarity 录像解析库",
+        }
+        for rel, label in need.items():
+            if not os.path.isfile(os.path.join(engine, rel)):
+                status.problems.append(f"解析引擎缺文件：{rel}（{label}）")
+        if not os.path.isdir(os.path.join(engine, "lib")):
+            status.problems.append("解析引擎目录下没有 lib/（jar 依赖）")
+
+        # 2) Java
+        java = _resolve_java(engine, java_path)
+        if not java:
+            status.problems.append("找不到 Java 运行时（java / jre/bin/java 都没有）")
+        elif not _java_works(java):
+            status.problems.append(f"Java 存在但跑不起来：{java}（版本或架构不匹配）")
+        else:
+            status.java = java
+            status.detail.append(f"Java：{java}")
 
     # 3) Python 解压依赖
     try:
