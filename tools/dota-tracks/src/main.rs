@@ -27,6 +27,35 @@ const CELL_SIZE: f64 = 128.0;
 /// Dota 2 是 30 tick/秒，63 / 30 = 2.1 秒。
 const SNAPSHOT_TICKS: u32 = 63;
 
+/// `CDOTA_DataRadiant` / `CDOTA_DataDire` 上按人存的计数器，
+/// 路径是 `m_vecDataTeam.{team_slot:04d}.{field}`。
+///
+/// 这些字段**只在这个实体上有**：英雄实体上没有金钱与补刀，`CDOTA_PlayerResource`
+/// 上只有等级和 K/D/A。顺序与 `EconRow::v` 一一对应，改这里必须同步改写入端。
+const ECON_FIELDS: [&str; 14] = [
+    "m_iNetWorth",
+    "m_iTotalEarnedGold",
+    "m_iTotalEarnedXP",
+    "m_iLastHitCount",
+    "m_iDenyCount",
+    "m_iReliableGold",
+    "m_iUnreliableGold",
+    "m_iGoldSpentOnBuybacks",
+    "m_iCreepKillGold",
+    "m_iHeroKillGold",
+    "m_iNeutralKillGold",
+    "m_iBuildingGold",
+    "m_iOtherGold",
+    "m_iComebackGold",
+];
+
+/// `CDOTA_PlayerResource` 上按人存的 K/D/A 与连杀，路径是
+/// `m_vecPlayerTeamData.{pid:04d}.{field}`。
+const KDA_FIELDS: [&str; 4] = ["m_iKills", "m_iDeaths", "m_iAssists", "m_iStreak"];
+
+/// 队伍数据的槽位数上限。正常 5 人，自定义模式可能更多，建宽一点省得越界。
+const MAX_TEAM_SLOTS: usize = 16;
+
 fn as_f64(v: &FieldValue) -> Option<f64> {
     match v {
         FieldValue::Float(f) => f.is_finite().then_some(f64::from(*f)),
@@ -132,6 +161,88 @@ impl WardPaths {
     }
 }
 
+/// `CDOTA_DataRadiant` / `CDOTA_DataDire` 的字段路径缓存：`[team_slot][field]`。
+///
+/// 两个实体共用一套结构，但 send table 不同 serializer，缓存键要带上 serializer id。
+struct EconPaths {
+    slots: Vec<Vec<Option<FieldPath>>>,
+}
+
+impl EconPaths {
+    fn build(schema: &SendTableSchema, entity: &Entity) -> Self {
+        let Some(sid) = entity.serializer else {
+            return Self { slots: Vec::new() };
+        };
+        let slots = (0..MAX_TEAM_SLOTS)
+            .map(|slot| {
+                ECON_FIELDS
+                    .iter()
+                    .map(|f| resolve_field(schema, sid, &format!("m_vecDataTeam.{slot:04}.{f}")))
+                    .collect()
+            })
+            .collect();
+        Self { slots }
+    }
+
+    fn read(&self, e: &Entity, slot: usize, field: usize) -> Option<i64> {
+        let p = self.slots.get(slot)?.get(field)?.as_ref()?;
+        e.state.get(p).and_then(as_f64).map(|v| v as i64)
+    }
+}
+
+/// `CDOTA_PlayerResource` 的路径缓存：队伍、队内槽位、K/D/A。
+/// pid 就是 `m_vecPlayerTeamData` 的索引 —— 这个实体上没有 `m_iPlayerID`，
+/// 所以「第几个玩家」只能靠数组下标，和 gem 的 `scan_player_resource` 一致。
+struct PrPaths {
+    team: Vec<Option<FieldPath>>,
+    slot: Vec<Option<FieldPath>>,
+    kda: Vec<[Option<FieldPath>; 4]>,
+}
+
+impl PrPaths {
+    fn build(schema: &SendTableSchema, entity: &Entity) -> Self {
+        let Some(sid) = entity.serializer else {
+            return Self {
+                team: Vec::new(),
+                slot: Vec::new(),
+                kda: Vec::new(),
+            };
+        };
+        let team = (0..MAX_TEAM_SLOTS)
+            .map(|i| resolve_field(schema, sid, &format!("m_vecPlayerData.{i:04}.m_iPlayerTeam")))
+            .collect();
+        let slot = (0..MAX_TEAM_SLOTS)
+            .map(|i| resolve_field(schema, sid, &format!("m_vecPlayerTeamData.{i:04}.m_iTeamSlot")))
+            .collect();
+        let kda = (0..MAX_TEAM_SLOTS)
+            .map(|i| {
+                std::array::from_fn(|k| {
+                    resolve_field(
+                        schema,
+                        sid,
+                        &format!("m_vecPlayerTeamData.{i:04}.{}", KDA_FIELDS[k]),
+                    )
+                })
+            })
+            .collect();
+        Self { team, slot, kda }
+    }
+}
+
+/// econ.csv 的一行：`t,tick,pid,team,team_slot,<ECON_FIELDS>,gold,kills,deaths,assists,streak`。
+///
+/// 经济值一律取原始整数，不在这里做任何派生 —— GPM/XPM 要除的是**游戏时长**
+/// 而不是录像长度（本机实测差 292 秒），而且满级后 `m_iTotalEarnedXP` 会封顶
+/// 在 64400，怎么处理是取数的人该决定的事。
+struct EconRow {
+    tick: u32,
+    pid: usize,
+    team: i64,
+    slot: i64,
+    v: [i64; ECON_FIELDS.len()],
+    kda: [i64; 4],
+}
+
 struct Tracks {
     stride: u32,
     /// 必须按 serializer 分开缓存：不同英雄是不同 send table，
@@ -157,6 +268,12 @@ struct Tracks {
     latest_items: HashMap<u32, [u32; 9]>,
     /// items.csv 的行。
     items_rows: Vec<ItemsRow>,
+    /// econ.csv 的行。
+    econ_rows: Vec<EconRow>,
+    /// `CDOTA_DataRadiant`/`Dire` 的字段路径，按 (serializer, 无) 缓存。
+    econ_paths: HashMap<Option<u32>, EconPaths>,
+    /// `CDOTA_PlayerResource` 的字段路径，建一次复用。
+    pr_paths: Option<PrPaths>,
     /// 只看战报时跳过逐帧导出：`fine.csv` 是全部产物里最大的一份（实测 80 MB），
     /// 而战报、数据块都用不到它。跳过时**不创建这个文件** —— 留一个空文件会让
     /// 缓存逻辑以为「已有逐帧数据」，之后要看回放时永远不会自动补。
@@ -321,6 +438,9 @@ impl Tracks {
             latest: HashMap::new(),
             latest_items: HashMap::new(),
             items_rows: Vec::new(),
+            econ_rows: Vec::new(),
+            econ_paths: HashMap::new(),
+            pr_paths: None,
             last_snapshot_tick: 0,
             skip_fine: false,
             wards: HashMap::new(),
@@ -449,6 +569,78 @@ impl ReplayObserver for Tracks {
                 });
             }
             self.items_rows.extend(rows);
+        }
+
+        // ---- 经济快照：与 hp/items 同一个节奏 ----
+        // 数据来自 CDOTA_DataRadiant / CDOTA_DataDire（按 team_slot 存），
+        // K/D/A 来自 CDOTA_PlayerResource（按 pid 存）。两边都要，
+        // 因为净资产的槽位是「队内第几个」，不是全局 pid。
+        if snapshot_now {
+            if self.pr_paths.is_none() {
+                self.pr_paths = Some(PrPaths::build(manager.schema(), pr));
+            }
+            if let Some(prp) = self.pr_paths.as_ref() {
+                let mut players: Vec<(usize, i64, i64, [i64; 4])> = Vec::new();
+                for idx in 0..MAX_TEAM_SLOTS {
+                    let team = prp
+                        .team
+                        .get(idx)
+                        .and_then(|p| p.as_ref())
+                        .and_then(|p| pr.state.get(p))
+                        .and_then(as_f64);
+                    let slot = prp
+                        .slot
+                        .get(idx)
+                        .and_then(|p| p.as_ref())
+                        .and_then(|p| pr.state.get(p))
+                        .and_then(as_f64);
+                    let (Some(team), Some(slot)) = (team, slot) else { continue };
+                    // 只认天辉(2)与夜魇(3)：教练位是 1/14，空位是 0。
+                    if team != 2.0 && team != 3.0 {
+                        continue;
+                    }
+                    if slot < 0.0 || slot as usize >= MAX_TEAM_SLOTS {
+                        continue;
+                    }
+                    let kda: [i64; 4] = std::array::from_fn(|k| {
+                        prp.kda
+                            .get(idx)
+                            .and_then(|a| a[k].as_ref())
+                            .and_then(|p| pr.state.get(p))
+                            .and_then(as_f64)
+                            .unwrap_or(0.0) as i64
+                    });
+                    players.push((idx, team as i64, slot as i64, kda));
+                }
+
+                let mut rows = Vec::with_capacity(players.len());
+                for (pid, team, slot, kda) in players {
+                    let class = if team == 2.0 as i64 {
+                        "CDOTA_DataRadiant"
+                    } else {
+                        "CDOTA_DataDire"
+                    };
+                    let Some(de) = manager.find_by_class_name(class) else { continue };
+                    let key = de.serializer.map(|s| s.index() as u32);
+                    let paths = self
+                        .econ_paths
+                        .entry(key)
+                        .or_insert_with(|| EconPaths::build(manager.schema(), de));
+                    let mut v = [0i64; ECON_FIELDS.len()];
+                    for (i, out) in v.iter_mut().enumerate() {
+                        *out = paths.read(de, slot as usize, i).unwrap_or(0);
+                    }
+                    rows.push(EconRow {
+                        tick: net_tick,
+                        pid,
+                        team,
+                        slot,
+                        v,
+                        kda,
+                    });
+                }
+                self.econ_rows.extend(rows);
+            }
         }
     }
 
@@ -638,6 +830,26 @@ fn main() -> ExitCode {
     fill_levels(&replay, &mut obs);
     let elapsed = t0.elapsed();
 
+    eprintln!(
+        "游戏时钟 duration_s={:?} game_time_s={:?} opendota_start_s={:?} combat_log_start_s={:?}",
+        replay.clock.duration_s, replay.clock.game_time_s, replay.clock.opendota_start_s,
+        replay.clock.combat_log_start_s
+    );
+
+    // 录像里 t=0 不等于开赛：选人、加载、结算都算进了 tick。用总时长反推开赛点，
+    // econ.csv 的 game_t 才是「比赛第几秒」，算 GPM 才不会低一成多。
+    //
+    // ⚠ 终点要用**最后一个 net_tick**（`on_tick_start` 看到的），不能用 `replay.tick`：
+    // 后者是最后一个完整数据包的 tick，实测比 net_tick 小 496 tick（16.5 秒），
+    // 拿它当终点会让 game_t 整体偏移。
+    let last_tick = obs.tick_seen.iter().copied().max().unwrap_or(replay.tick);
+    let t_end = f64::from(last_tick) / TICKS_PER_SECOND;
+    let start_offset = replay.clock.duration_s.map(|d| t_end - d as f64);
+    match start_offset {
+        Some(off) => eprintln!("开赛点 t={off:.1}s（录像终点 {t_end:.1}s - 总时长）"),
+        None => eprintln!("⚠ 拿不到总时长，econ.csv 的 game_t 列留空"),
+    }
+
     eprintln!("hero→pid 映射 {:?}", obs.hero_pid);
     eprintln!("各玩家等级 {:?}", &obs.pid_level[..10]);
 
@@ -673,6 +885,7 @@ fn main() -> ExitCode {
     eprintln!("战斗日志事件 {}", obs.combat.len());
     eprintln!("hp 采样行 {}", obs.hp_rows.len());
     eprintln!("装备快照行 {}", obs.items_rows.len());
+    eprintln!("经济快照行 {}", obs.econ_rows.len());
 
     match out_dir {
         Some(dir) => {
@@ -689,11 +902,14 @@ fn main() -> ExitCode {
                     v.entity_events.len()
                 );
             }
-            if let Err(e) = write_all(&dir, &obs, visibility.as_ref()) {
+            if let Err(e) = write_all(&dir, &obs, visibility.as_ref(), start_offset) {
                 eprintln!("写入 {} 失败：{e}", dir.display());
                 return ExitCode::FAILURE;
             }
-            eprintln!("已写出 {} 下的 fine/hp/ward/items/combat/visibility", dir.display());
+            eprintln!(
+                "已写出 {} 下的 fine/hp/ward/items/econ/combat/visibility",
+                dir.display()
+            );
         }
         None => {
             // 不带 --out 时保持老行为：fine.csv 打到 stdout。
@@ -711,6 +927,7 @@ fn write_all(
     dir: &std::path::Path,
     obs: &Tracks,
     vis: Option<&gem_core::collectors::VisibilityRecords>,
+    start_offset: Option<f64>,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     if !obs.skip_fine {
@@ -726,6 +943,9 @@ fn write_all(
     f.flush()?;
     let mut f = BufWriter::new(std::fs::File::create(dir.join("items.csv"))?);
     write_items(&mut f, obs);
+    f.flush()?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("econ.csv"))?);
+    write_econ(&mut f, obs, start_offset);
     f.flush()?;
     let mut f = BufWriter::new(std::fs::File::create(dir.join("combat.jsonl"))?);
     write_combat(&mut f, obs);
@@ -809,7 +1029,12 @@ fn write_wards(w: &mut impl Write, obs: &Tracks) {
 /// 那边本来就有中文名表、`_normalize_item_key` 和旧名别名，
 /// 在 Rust 里再塞一张 id→key 表只会多一处要同步的东西。
 fn write_items(w: &mut impl Write, obs: &Tracks) {
-    for r in &obs.items_rows {
+    // 行序必须锁死：`latest_items` 是 HashMap，遍历顺序每次运行都变，
+    // 直接落盘会让同样的输入产出内容相同、行序随机的 items.csv
+    // （实测同机连跑两次 md5 就不同）。hp.csv 早就排过序，这里补齐。
+    let mut rows: Vec<&ItemsRow> = obs.items_rows.iter().collect();
+    rows.sort_by_key(|r| (r.tick, r.handle));
+    for r in rows {
         let pid = if r.pid == usize::MAX { -1i64 } else { r.pid as i64 };
         let _ = write!(
             w,
@@ -823,6 +1048,55 @@ fn write_items(w: &mut impl Write, obs: &Tracks) {
             let _ = write!(w, ",{item}");
         }
         let _ = writeln!(w);
+    }
+}
+
+/// `econ.csv`：`t,tick,pid,team,team_slot,<ECON_FIELDS 顺序的 14 列>,gold,kills,deaths,assists,streak`。
+///
+/// `gold` 是 `m_iReliableGold + m_iUnreliableGold`（当前手上能花的钱），
+/// 与 `earned_gold`（全局累计赚取）不是一回事，买装备会让前者掉、后者不动。
+///
+/// 一行 = 一个玩家在一个采样时刻。数值全是原始整数，不做 GPM/XPM 之类的派生。
+fn write_econ(w: &mut impl Write, obs: &Tracks, start_offset: Option<f64>) {
+    let _ = writeln!(
+        w,
+        "t,game_t,tick,pid,team,team_slot,nw,earned_gold,earned_xp,last_hits,denies,reliable,unreliable,gold_spent_buyback,creep_gold,hero_gold,neutral_gold,building_gold,other_gold,comeback_gold,gold,kills,deaths,assists,streak"
+    );
+
+    for r in &obs.econ_rows {
+        let t = f64::from(r.tick) / TICKS_PER_SECOND;
+        let _ = write!(w, "{t:.1},");
+        // game_t 才是「比赛进行到第几秒」。t 是录像里的绝对时间，两者相差开场前的
+        // 选人/加载期（本机实测 307 秒）。算 GPM/XPM 要用 game_t，用 t 会低一成多。
+        // 拿不到总时长时留空，宁可显式缺一列，也不要给一个看起来合理的错数。
+        match start_offset {
+            Some(off) => {
+                let _ = write!(w, "{:.1}", t - off);
+            }
+            None => {}
+        }
+        let _ = write!(
+            w,
+            ",{},{},{},{},{}",
+            r.tick, r.pid, r.team, r.slot, r.v[0]
+        );
+        // earned_gold, earned_xp, last_hits, denies, reliable, unreliable, buyback
+        for i in 1..8 {
+            let _ = write!(w, ",{}", r.v[i]);
+        }
+        // 金币分项（creep/hero/neutral/building/other/comeback）
+        for i in 8..ECON_FIELDS.len() {
+            let _ = write!(w, ",{}", r.v[i]);
+        }
+        let _ = writeln!(
+            w,
+            ",{},{},{},{},{}",
+            r.v[5] + r.v[6],
+            r.kda[0],
+            r.kda[1],
+            r.kda[2],
+            r.kda[3]
+        );
     }
 }
 

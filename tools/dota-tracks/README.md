@@ -19,17 +19,19 @@
 
 | 平台 | 文件 | 大小 | 链接方式 |
 |---|---|---|---|
-| Linux x86_64 | `bin/dota-tracks-linux-x64` | 1,258,240 B | `static-pie`（musl），`ldd` = `statically linked` |
-| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 1,123,328 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
+| Linux x86_64 | `bin/dota-tracks-linux-x64` | 1,291,008 B | `static-pie`（musl），`ldd` = `statically linked` |
+| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 1,155,584 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
 
 两个都是 `panic=abort + lto + strip`，没有任何第三方运行库。
 （接视野之前是 877 KB / 735 KB；涨的是 gem 的 `EntityCollectors`，
-它的 `visibility` 方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。）
+它的 `visibility` 方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。
+再加 `econ.csv` 又长了约 24 KB。）
 
 已验证：
 
 - Linux 版在 `alpine`（无 glibc）容器里可直接运行
-- Windows 版在 Windows 上对真实 `.dem` 跑通（177,550 行 / 0.67 s）
+- Windows 版在 Windows 上对真实 `.dem` 跑通（38 MB dem，1.9 秒 / 6460 行经济快照）
+- **两个平台的六个产物 md5 完全一致**（同一份 38 MB dem 交叉验证），可复现
 
 代价：一次解析从 4.9 秒涨到 **9.1 秒**，峰值内存 149 → 167 MB
 （60 MB dem、stride=2、五个产物全出）。团战复盘是离线任务，这个量级没问题。
@@ -51,13 +53,14 @@ dota-tracks <demo> [stride_ticks=1] [--out 目录] [--no-fine]
 
 - **不给 `--out`**：stdout 出一份 `fine.csv`，`t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y`。
   插件走的就是这条路（`run_tracks`），前端 `read_fine` 零改动。
-- **给 `--out 目录`**：一次解析写出六个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
+- **给 `--out 目录`**：一次解析写出七个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
 
   | 文件 | 内容 | 采样 |
   |---|---|---|
   | `fine.csv` | 逐帧状态 | 按 `stride` |
   | `hp.csv` | 状态快照（带实体句柄，含幻象） | 每 63 tick = 2.1 秒 |
   | `items.csv` | 装备栏快照（带实体句柄，含幻象） | 同上 |
+  | `econ.csv` | 经济 / 补刀 / 净资产 / 买活 / K-D-A | 同上 |
   | `ward.csv` | 眼位 | 事件触发 |
   | `combat.jsonl` | 战斗日志 | 事件触发 |
   | `visibility.csv` | **团队视野掩码**：谁被对面看见了 | 状态变化时 |
@@ -125,6 +128,50 @@ t,pid,handle,hero,item1,...,item9
 `handle` 列与 `hp.csv` 同义：幻象也是 `CDOTA_Unit_Hero_*`，装备栏空或复制，
 一场齐天大圣能刷出两万多行。分析层 `main_hero_handles()`（判据与血量表完全一致）
 用它剔掉幻象，只留本体。
+
+### `econ.csv`：经济数据全在 `CDOTA_DataRadiant` / `CDOTA_DataDire` 上
+
+```
+t,game_t,tick,pid,team,team_slot,nw,earned_gold,earned_xp,last_hits,denies,
+reliable,unreliable,gold_spent_buyback,creep_gold,hero_gold,neutral_gold,
+building_gold,other_gold,comeback_gold,gold,kills,deaths,assists,streak
+```
+
+英雄实体上**没有**金钱与补刀，`CDOTA_PlayerResource` 上只有等级与 K/D/A。
+经济计数在 `m_vecDataTeam.{team_slot:04d}.*` 里，K/D/A 在
+`m_vecPlayerTeamData.{pid:04d}.*` 里 —— 两套索引不是一回事，所以两个都要读：
+`team_slot` 是「队内第几个」，`pid` 是全局玩家号。
+
+**列的含义**
+
+| 列 | 含义 |
+|---|---|
+| `nw` | 净资产（`m_iNetWorth`），已含装备价值 |
+| `earned_gold` | 全局累计赚取，买装备不会让它掉 |
+| `gold` | 手上的钱 = `reliable + unreliable`，买东西会掉 |
+| `last_hits` / `denies` | 补刀 / 反补 |
+| `gold_spent_buyback` | 累计买活花费，只在买活那一下跳变 |
+| `creep_gold` … `comeback_gold` | 收入分项（小兵/英雄/野怪/建筑/其他/翻盘金） |
+| `kills` / `deaths` / `assists` / `streak` | K/D/A 与当前连杀 |
+
+**⚠ `game_t` 不是 `t`**。`t` 是录像里的绝对时间，`t=0` 时刻还在选人加载；
+`game_t` 才是「比赛进行到第几秒」。实测同一场差 **307 秒** —— 算 GPM/XPM
+必须用 `game_t`，用 `t` 会低一成多。反推方式是「最后一个 net_tick − 总时长」，
+`replay.tick` 不能用（它比 net_tick 小 496 tick，会让整列偏移 16 秒）。
+
+**GPM / XPM 没有直接给**，因为那是「取数的人」该定的口径，而这里有两个坑：
+
+1. **`earned_xp` 在 30 级封顶 64400**，满级后不再增长 → 满级玩家的 XPM 必然偏低。
+   同一场实测：没满级的 7 人 XPM 与 OpenDota 一个数不差，满级的 3 人偏低 5–10%。
+2. 英雄实体上的 `m_iCurrentXP` **每次升级归零**，拿它算 XPM 会算出锯齿，别用。
+
+**与 OpenDota 对过账**（match 9089983688，10 人全量）：
+`nw` / `last_hits` / `denies` **一个数都不差**；`earned_gold ÷ game_t` 得到的
+GPM 与 `gold_per_min` 一致（Axe 70284 ÷ 37.02 分 = 1898.9 vs 1898）。
+
+买活另有 `combat.jsonl` 里的 `DOTA_COMBATLOG_BUYBACK` 事件，但 `atk` 是空的
+—— 买活事件的攻击者是空实体，玩家只能从 `value` 取（值是 `pid`）。
+两份数据可以互相校验：本场 2 条事件，对上 `gold_spent_buyback` 只有 2 个人非零。
 
 ## 与 Java Fine 的差异（实测，同场 9079515339）
 

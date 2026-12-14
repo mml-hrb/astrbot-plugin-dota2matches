@@ -1,4 +1,4 @@
-"""接线自检：导出器四产物 -> 分析层解析 -> 关键指标。
+"""接线自检：导出器七产物 -> 分析层解析 -> 关键指标。
 
 不属于插件发布内容，验证完可删。
 
@@ -7,7 +7,7 @@
 两个层次都测：
 
 1. **插件实际路径** ``run_tracks`` —— 只出 ``fine.csv``，喂 ``read_fine``。
-2. **全量路径** ``--out`` —— 四个产物一起出，量「导出端全量、分析端过滤」
+2. **全量路径** ``--out`` —— 七个产物一起出，量「导出端全量、分析端过滤」
    是否真的成立（hp.csv 里幻象多，``_read_hp`` 收完后每个英雄只剩一组）。
 """
 import asyncio
@@ -44,9 +44,9 @@ def check_fine(binary, out_csv):
 
 
 def check_all(binary):
-    """全量路径：六个产物，走插件真实调用的 run_tracks_all。"""
+    """全量路径：七个产物，走插件真实调用的 run_tracks_all。"""
     asyncio.run(P.run_tracks_all(binary, DEM, WORK, stride=STRIDE))
-    for name in ("fine.csv", "hp.csv", "ward.csv", "items.csv",
+    for name in ("fine.csv", "hp.csv", "ward.csv", "items.csv", "econ.csv",
                  "combat.jsonl", "visibility.csv"):
         p = os.path.join(WORK, name)
         assert os.path.exists(p), "缺产物 %s" % name
@@ -101,7 +101,74 @@ def check_all(binary):
           % (n_raw, n_kept, 100 * (1 - n_kept / max(n_raw, 1))))
     empty = [k for k, v in kept.items() if not any(g for _, g in v)]
     assert not empty, "这些英雄全程没有一件装备，八成是列定位错了：%s" % empty
+
+    check_econ()
     return hp, combat, wards, vis, kept
+
+
+def check_econ():
+    """经济：十人齐全、单调性、game_t 与 OpenDota 的量级对得上。
+
+    这里只做「形状」自检 —— 绝对值要跟对局实际比，脚本里没有第二份数据源。
+    但没有这几条，字段读错槽位也会安安静静地出一份看起来正常的 csv。
+    """
+    path = os.path.join(WORK, "econ.csv")
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        head = fh.readline().strip().split(",")
+        idx = {name: i for i, name in enumerate(head)}
+        for line in fh:
+            p = line.rstrip("\n").split(",")
+            if len(p) != len(head):
+                continue
+            rows.append(p)
+    assert rows, "econ.csv 没有数据行"
+    print("  econ.csv %d 行，%d 列" % (len(rows), len(head)))
+
+    for need in ("game_t", "pid", "team", "team_slot", "nw", "earned_gold",
+                 "earned_xp", "last_hits", "denies", "reliable", "unreliable",
+                 "gold_spent_buyback", "gold", "kills", "deaths", "assists"):
+        assert need in idx, "econ.csv 缺列 %s" % need
+
+    pids = {r[idx["pid"]] for r in rows}
+    assert len(pids) == 10, "econ.csv 只有 %d 个玩家" % len(pids)
+
+    # 每人采样点数一致 —— 和 hp.csv 同理，相位错开会在这里露出来
+    per = collections.Counter(r[idx["pid"]] for r in rows)
+    assert max(per.values()) - min(per.values()) <= 1, "采样点不齐：%s" % dict(per)
+
+    # 分成两队，且每队 5 人
+    by_team = collections.defaultdict(set)
+    for r in rows:
+        by_team[r[idx["team"]]].add(r[idx["pid"]])
+    assert sorted(len(v) for v in by_team.values()) == [5, 5], \
+        "分队不对：%s" % {k: len(v) for k, v in by_team.items()}
+
+    # 每个 pid 的 earned_gold / earned_xp / last_hits 必须单调不减
+    for col in ("earned_gold", "earned_xp", "last_hits"):
+        bad = 0
+        for pid in pids:
+            seq = [int(r[idx[col]]) for r in rows if r[idx["pid"]] == pid]
+            bad += sum(1 for a, b in zip(seq, seq[1:]) if b < a)
+        assert bad == 0, "%s 出现 %d 处回退，槽位或字段读错了" % (col, bad)
+
+    # game_t 末值 = 比赛时长，必须是个正数且明显小于录像绝对时间
+    game_max = max(float(r[idx["game_t"]]) for r in rows if r[idx["game_t"]])
+    t_max = max(float(r[idx["t"]]) for r in rows)
+    assert 0 < game_max < t_max, "game_t 末值 %.0f 不合理（t 末值 %.0f）" % (game_max, t_max)
+    print("  时间轴 t=%.0f..%.0f | game_t=%.0f..%.0f（开场前 %.0f 秒）"
+          % (min(float(r[idx["t"]]) for r in rows), t_max,
+             min(float(r[idx["game_t"]]) for r in rows if r[idx["game_t"]]),
+             game_max, t_max - game_max))
+
+    # 一次像样的对局必然有补刀，全是 0 说明列全读空了
+    lh_max = max(int(r[idx["last_hits"]]) for r in rows)
+    nw_max = max(int(r[idx["nw"]]) for r in rows)
+    assert lh_max > 0, "全程补刀都是 0"
+    assert nw_max > 5000, "最高净资产只有 %d" % nw_max
+    print("  补刀最高 %d | 净资产最高 %d | 买活花费非零人数 %d"
+          % (lh_max, nw_max,
+             len({r[idx["pid"]] for r in rows if int(r[idx["gold_spent_buyback"]]) > 0})))
 
 
 binary = dota_replay.tracks_binary()
