@@ -14,10 +14,17 @@ use std::time::Instant;
 
 use gem_core::replay::{Replay, ReplayObserver, parse_replay_file};
 use gem_core::schema::{FieldPath, FieldValue, SendTableSchema};
+use gem_core::state::combat_log::CombatLogEntry;
 use gem_core::state::entities::{Entity, EntityOp, resolve_field};
 
 const TICKS_PER_SECOND: f64 = 30.0;
 const CELL_SIZE: f64 = 128.0;
+/// hp/items 这类「状态快照」的采样间隔，取 Java Snap 的 2.1 秒 —— 团队里
+/// 所有降采样（`build_fight_block` 的 brief 模式抽稀一半）都以它为基准，
+/// 比它更稀就没法在分析层「抽一半」而不失真了。导出端只保证够细，
+/// 至于喂给模型多少，是分析层的事。
+/// Dota 2 是 30 tick/秒，63 / 30 = 2.1 秒。
+const SNAPSHOT_TICKS: u32 = 63;
 
 fn as_f64(v: &FieldValue) -> Option<f64> {
     match v {
@@ -85,6 +92,41 @@ fn e_get<'a>(e: &'a Entity, p: &Option<FieldPath>) -> Option<&'a FieldValue> {
     p.as_ref().and_then(|p| e.state.get(p))
 }
 
+/// 眼位实体（Observer/Sentry Ward）的位置与队伍。
+/// 和英雄分开一份路径缓存：它们的 send table 不同，混用会读空。
+#[derive(Default, Clone)]
+struct WardPaths {
+    cell_x: Option<FieldPath>,
+    cell_y: Option<FieldPath>,
+    vec_x: Option<FieldPath>,
+    vec_y: Option<FieldPath>,
+    team: Option<FieldPath>,
+}
+
+impl WardPaths {
+    fn build(schema: &SendTableSchema, entity: &Entity) -> Self {
+        let Some(sid) = entity.serializer else {
+            return Self::default();
+        };
+        let f = |name: &str| resolve_field(schema, sid, name);
+        Self {
+            cell_x: f("CBodyComponent.m_cellX"),
+            cell_y: f("CBodyComponent.m_cellY"),
+            vec_x: f("CBodyComponent.m_vecX"),
+            vec_y: f("CBodyComponent.m_vecY"),
+            team: f("m_iTeamNum"),
+        }
+    }
+
+    fn pos(&self, e: &Entity) -> Option<(f64, f64)> {
+        let cx = self.cell_x.as_ref().and_then(|p| e.state.get(p)).and_then(as_u32)?;
+        let cy = self.cell_y.as_ref().and_then(|p| e.state.get(p)).and_then(as_u32)?;
+        let vx = self.vec_x.as_ref().and_then(|p| e.state.get(p)).and_then(as_f64)?;
+        let vy = self.vec_y.as_ref().and_then(|p| e.state.get(p)).and_then(as_f64)?;
+        Some((f64::from(cx) * CELL_SIZE + vx, f64::from(cy) * CELL_SIZE + vy))
+    }
+}
+
 struct Tracks {
     stride: u32,
     /// 必须按 serializer 分开缓存：不同英雄是不同 send table，
@@ -98,8 +140,20 @@ struct Tracks {
     /// 英雄实体 -> 玩家槽位（从 CDOTAPlayerController.m_nPlayerID 拿）
     /// 等级在英雄实体上是 0，必须从 CDOTA_PlayerResource 兜底。
     hero_pid: HashMap<u32, usize>,
-    /// 玩家槽位 -> 最新等级
+    /// 玩家槽位 -> 最新等级（逐 tick 刷新，不是终局值）
     pid_level: [i64; 16],
+    /// `CDOTA_PlayerResource.m_vecPlayerTeamData.N.m_iLevel` 的字段路径，建一次复用。
+    level_paths: Option<Vec<Option<FieldPath>>>,
+    /// hp.csv 的原始行：key = (tick, handle)。**本体与幻象各占一行**，不做取舍。
+    hp_rows: HashMap<(u32, u32), HpRow>,
+    /// 每个实体的最新状态（本体 + 全部幻象），每 tick 刷新，到点整体落盘。
+    latest: HashMap<u32, HpRow>,
+    /// 上次 dump 快照的 tick，用来做全局对齐的间隔控制。
+    last_snapshot_tick: u32,
+    /// 眼位实体 -> 记录（同一实体逐 tick 更新 last）。
+    wards: HashMap<u32, WardRow>,
+    ward_paths: HashMap<Option<u32>, WardPaths>,
+    combat: Vec<CombatRow>,
 }
 
 /// 解析结束后补等级：英雄实体上 m_nCurrentLevel 读出来是 0，
@@ -178,6 +232,49 @@ struct Row {
     life: i64,
 }
 
+/// hp.csv 的一行：``t, idx, name, hp, maxHp, mana, maxMana, lvl, alive, x, y, respawn``。
+/// 与 Java Snap 同格式；``respawn`` 恒为 -1（引擎那个值是错的，下游本来就只看血量序列）。
+#[derive(Clone)]
+struct HpRow {
+    tick: u32,
+    handle: u32,
+    short: String,
+    hp: i64,
+    max_hp: i64,
+    mana: f64,
+    max_mana: f64,
+    level: i64,
+    alive: i64,
+    x: f64,
+    y: f64,
+}
+
+/// ward.csv 的一行：``name, entity_id, team, born, x, y, last, level``。
+struct WardRow {
+    class: String,
+    index: u32,
+    team: i64,
+    born: f64,
+    x: f64,
+    y: f64,
+    last: f64,
+}
+
+/// combat.jsonl 的一行。字段名沿用 Dump 的输出（``atk/tgt/inf/val/at/tt/mdur/src``），
+/// 下游 ``build_fight_block`` 只读 ``at/tt/inf/mdur/val`` 与事件类型。
+struct CombatRow {
+    t: f64,
+    ty: String,
+    atk: String,
+    tgt: String,
+    inf: String,
+    val: i64,
+    at: i64,
+    tt: i64,
+    mdur: f64,
+    src: String,
+}
+
 impl Tracks {
     fn new(stride: u32) -> Self {
         Self {
@@ -190,30 +287,141 @@ impl Tracks {
             hero_hits: 0,
             hero_pid: HashMap::new(),
             pid_level: [0; 16],
+            level_paths: None,
+            hp_rows: HashMap::new(),
+            latest: HashMap::new(),
+            last_snapshot_tick: 0,
+            wards: HashMap::new(),
+            ward_paths: HashMap::new(),
+            combat: Vec::new(),
         }
     }
 }
 
 impl ReplayObserver for Tracks {
-    fn on_tick_start(&mut self, _replay: &Replay, net_tick: u32) {
+    fn on_tick_start(&mut self, replay: &Replay, net_tick: u32) {
         self.tick_seen.push(net_tick);
+
+        // hp 快照：**全局对齐**，每 SNAPSHOT_TICKS 个 tick 把所有实体
+        // （本体 + 幻象）的当前状态整体落盘一次。Java Snap 就是同一时刻
+        // 一行一个英雄；若让每个实体各按自己的相位采，下游按时刻读血量时
+        // 每行只剩三四个英雄，读起来像是有人掉线。
+        //
+        // 用「与上次相差」而不是 `net_tick % N == 0`：录像里 tick 增量实测为 2，
+        // 全是偶数的序列永远碰不到奇数模数，会让采样率莫名其妙掉一半。
+        if net_tick.saturating_sub(self.last_snapshot_tick) >= SNAPSHOT_TICKS
+            && !self.latest.is_empty()
+        {
+            self.last_snapshot_tick = net_tick;
+            let snapshot: Vec<HpRow> = self.latest.values().cloned().collect();
+            for mut row in snapshot {
+                row.tick = net_tick;
+                self.hp_rows.insert((net_tick, row.handle), row);
+            }
+        }
+
+        // 等级不在英雄实体上（m_nCurrentLevel 读出来是 0），必须从
+        // CDOTA_PlayerResource 取。每 tick 刷一遍才是「逐时刻等级」，
+        // 只在解析结束后读一次拿到的是终局值，早期团战会显示满级。
+        let Some(manager) = replay.entity_manager.as_ref() else { return };
+        let Some(pr) = manager.find_by_class_name("CDOTA_PlayerResource") else { return };
+        let Some(sid) = pr.serializer else { return };
+        if self.level_paths.is_none() {
+            let schema = manager.schema();
+            let mut v: Vec<Option<FieldPath>> = Vec::with_capacity(16);
+            for pid in 0..16usize {
+                v.push(resolve_field(
+                    schema,
+                    sid,
+                    &format!("m_vecPlayerTeamData.{pid:04}.m_iLevel"),
+                ));
+            }
+            self.level_paths = Some(v);
+        }
+        if let Some(paths) = self.level_paths.as_ref() {
+            for (pid, p) in paths.iter().enumerate() {
+                if let Some(p) = p {
+                    if let Some(v) = pr.state.get(p).and_then(as_f64) {
+                        if v > 0.0 {
+                            self.pid_level[pid] = v as i64;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn on_entity(&mut self, tick: u32, schema: &SendTableSchema, entity: &Entity, op: EntityOp) {
         let name = &*entity.class_name;
-        if !name.starts_with("CDOTA_Unit_Hero_") || op.has(EntityOp::DELETED) {
+
+        // ---- 眼位：只记出生位置与最后可见时刻，不进逐帧轨迹 ----
+        if name.starts_with("CDOTA_NPC_Observer_Ward") {
+            if op.has(EntityOp::DELETED) {
+                return;
+            }
+            let key = entity.serializer.map(|s| s.index() as u32);
+            let paths = self
+                .ward_paths
+                .entry(key)
+                .or_insert_with(|| WardPaths::build(schema, entity));
+            let Some((x, y)) = paths.pos(entity) else { return };
+            let team = e_get(entity, &paths.team).and_then(as_f64).unwrap_or(0.0) as i64;
+            let t = f64::from(tick) / TICKS_PER_SECOND;
+            let row = self.wards.entry(entity.index).or_insert_with(|| WardRow {
+                class: name.to_string(),
+                index: entity.index,
+                team,
+                born: t,
+                x,
+                y,
+                last: t,
+            });
+            if t >= row.born {
+                row.last = t;
+            }
+            return;
+        }
+
+        if !name.starts_with("CDOTA_Unit_Hero_") {
+            return;
+        }
+        // 实体消失（幻象到点、分身回收）就把快照撤掉，否则它会一直停在
+        // 消失前那一刻被反复写进 hp.csv，看起来像个不动的英雄。
+        if op.has(EntityOp::DELETED) {
+            self.latest.remove(&entity.index);
             return;
         }
         self.hero_hits += 1;
 
-        let key = entity.serializer.map(|s| s.index() as u32);
-        let paths = self.paths.entry(key).or_insert_with(|| HeroPaths::build(schema, entity));
-
-        if let Some(prev) = self.last_sample.get(&entity.index) {
-            if tick.saturating_sub(*prev) < self.stride {
-                return;
+        // 英雄实体 -> 玩家槽位。等级只能按槽位去 CDOTA_PlayerResource 查，
+        // 而槽位映射要先在英雄实体自己身上读 m_nPlayerID 才拿得到。
+        if let Some(sid) = entity.serializer {
+            if !self.hero_pid.contains_key(&entity.index) {
+                let pid = ["m_nPlayerID", "m_iPlayerID"]
+                    .iter()
+                    .filter_map(|n| resolve_field(schema, sid, n))
+                    .find_map(|p| entity.state.get(&p).and_then(as_f64))
+                    .filter(|v| (0.0..16.0).contains(v));
+                if let Some(pid) = pid {
+                    self.hero_pid.insert(entity.index, pid as usize);
+                }
             }
         }
+
+        let key = entity.serializer.map(|s| s.index() as u32);
+        let paths = self
+            .paths
+            .entry(key)
+            .or_insert_with(|| HeroPaths::build(schema, entity));
+
+        // fine 是「逐实体按 stride 记轨迹」；hp 是「全局每 2.1 秒给所有实体拍一张」，
+        // 两者节奏不同，只有 fine 在这里判到期。hp 快照每 tick 都刷新，
+        // 由 on_tick_start 统一落盘 —— 否则各实体的采样相位会错开，
+        // 下游按时刻行看血量时，每行只剩三四个英雄。
+        let due_fine = match self.last_sample.get(&entity.index) {
+            Some(prev) => tick.saturating_sub(*prev) >= self.stride,
+            None => true,
+        };
 
         let Some((x, y)) = paths.pos(entity) else { return };
 
@@ -221,24 +429,87 @@ impl ReplayObserver for Tracks {
         let max_hp = e_get(entity, &paths.max_hp).and_then(as_f64).unwrap_or(1.0) as i64;
         let mana = e_get(entity, &paths.mana).and_then(as_f64).unwrap_or(0.0);
         let max_mana = e_get(entity, &paths.max_mana).and_then(as_f64).unwrap_or(0.0);
-        let level = e_get(entity, &paths.level).and_then(as_f64).unwrap_or(0.0) as i64;
+        let raw_level = e_get(entity, &paths.level).and_then(as_f64).unwrap_or(0.0) as i64;
         let life = e_get(entity, &paths.life_state).and_then(as_u32).unwrap_or(0) as i64;
+        let alive = if life == 0 { 1 } else { 0 };
+        // 英雄实体上的等级字段恒为 0，回落到本 tick 刚从 PlayerResource 刷出来的槽位等级。
+        let level = if raw_level > 0 {
+            raw_level
+        } else {
+            self.hero_pid
+                .get(&entity.index)
+                .and_then(|pid| self.pid_level.get(*pid))
+                .copied()
+                .unwrap_or(0)
+        };
 
-        self.last_sample.insert(entity.index, tick);
-        self.names
+        let short = self
+            .names
             .entry(entity.index)
-            .or_insert_with(|| name.trim_start_matches("CDOTA_Unit_Hero_").to_string());
-        self.rows.push(Row { tick, handle: entity.index, x, y, hp, max_hp, mana, max_mana, level, life });
+            .or_insert_with(|| name.trim_start_matches("CDOTA_Unit_Hero_").to_string())
+            .clone();
+
+        // 每个实体每 tick 都刷新自己的「当前状态」，等 on_tick_start 到点统一落盘。
+        // 本体与幻象各占一份，导出端不做任何取舍 ——「哪条是本体」需要跨采样点
+        // 才能判断，是分析侧的事（下游 _read_hp 按最大 maxHp 的句柄认）。
+        // 导出端一过滤，满血幻象这种情形就再也没法在分析层补救了。
+        self.latest.insert(entity.index, HpRow {
+            tick,
+            handle: entity.index,
+            short,
+            hp,
+            max_hp,
+            mana,
+            max_mana,
+            level,
+            alive,
+            x,
+            y,
+        });
+
+        if due_fine {
+            self.last_sample.insert(entity.index, tick);
+            self.rows.push(Row { tick, handle: entity.index, x, y, hp, max_hp, mana, max_mana, level, life });
+        }
+    }
+
+    fn on_combat_log(&mut self, entry: &CombatLogEntry) {
+        let t = entry
+            .timestamp_s
+            .map(f64::from)
+            .or(entry.game_time_s.map(|v| v as f64))
+            .unwrap_or(0.0);
+        self.combat.push(CombatRow {
+            t,
+            ty: format!("DOTA_COMBATLOG_{}", entry.log_type.as_str()),
+            atk: entry.attacker_name.to_string(),
+            tgt: entry.target_name.to_string(),
+            inf: entry.inflictor_name.to_string(),
+            val: i64::from(entry.value),
+            at: entry.attacker_team.unwrap_or(0) as i64,
+            tt: entry.target_team.unwrap_or(0) as i64,
+            mdur: entry.modifier_duration_s.unwrap_or(0.0) as f64,
+            src: entry.damage_source_name.to_string(),
+        });
     }
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let Some(path) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: dota-tracks <demo> [stride_ticks=1]");
+    let Some(first) = args.next() else {
+        eprintln!("usage: dota-tracks <demo> [stride_ticks=1] [--out DIR]");
         return ExitCode::from(2);
     };
-    let stride: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let path = PathBuf::from(first);
+    let mut stride: u32 = 1;
+    let mut out_dir: Option<PathBuf> = None;
+    while let Some(a) = args.next() {
+        if a == "--out" {
+            out_dir = args.next().map(PathBuf::from);
+        } else if let Ok(v) = a.parse() {
+            stride = v;
+        }
+    }
 
     let mut obs = Tracks::new(stride);
     let t0 = Instant::now();
@@ -283,17 +554,53 @@ fn main() -> ExitCode {
     iv.sort_by_key(|(g, _)| *g);
     eprintln!("实际采样间隔分布(前6): {:?}", &iv[..iv.len().min(6)]);
 
-    let stdout = std::io::stdout();
-    let mut w = BufWriter::new(stdout.lock());
-    // 直接输出与 Java Fine 的 fine.csv 同格式，前端 dota_fight_html.read_fine 零改动
+    eprintln!("眼位实体 {}", obs.wards.len());
+    eprintln!("战斗日志事件 {}", obs.combat.len());
+    eprintln!("hp 采样行 {}", obs.hp_rows.len());
+
+    match out_dir {
+        Some(dir) => {
+            if let Err(e) = write_all(&dir, &obs) {
+                eprintln!("写入 {} 失败：{e}", dir.display());
+                return ExitCode::FAILURE;
+            }
+            eprintln!("已写出 {} 下的 fine/hp/ward/combat", dir.display());
+        }
+        None => {
+            // 不带 --out 时保持老行为：fine.csv 打到 stdout。
+            let stdout = std::io::stdout();
+            let mut w = BufWriter::new(stdout.lock());
+            write_fine(&mut w, &obs);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// 一次遍历写全部产物。四个文件的列契约与 Java 的 Snap/Dump 一致，
+/// 下游 `dota_replay_parse` / `dota_fight_html` 不需要区分来源。
+fn write_all(dir: &std::path::Path, obs: &Tracks) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("fine.csv"))?);
+    write_fine(&mut f, obs);
+    f.flush()?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("hp.csv"))?);
+    write_hp(&mut f, obs);
+    f.flush()?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("ward.csv"))?);
+    write_wards(&mut f, obs);
+    f.flush()?;
+    let mut f = BufWriter::new(std::fs::File::create(dir.join("combat.jsonl"))?);
+    write_combat(&mut f, obs);
+    f.flush()?;
+    Ok(())
+}
+
+/// `t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y` —— 与 Java Fine 同格式。
+fn write_fine(w: &mut impl Write, obs: &Tracks) {
     let _ = writeln!(w, "t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y");
     for r in &obs.rows {
         let short = obs.names.get(&r.handle).map(String::as_str).unwrap_or("?");
-        let full = if short.starts_with("CDOTA_Unit_Hero_") {
-            short.to_string()
-        } else {
-            format!("CDOTA_Unit_Hero_{short}")
-        };
+        let full = format!("CDOTA_Unit_Hero_{short}");
         // alive 翻转：m_lifeState 0 = 存活，前端判据是 alive == 1。
         let alive = if r.life == 0 { 1 } else { 0 };
         let _ = writeln!(
@@ -313,5 +620,65 @@ fn main() -> ExitCode {
             r.y
         );
     }
-    ExitCode::SUCCESS
+}
+
+/// `t,idx,name,hp,maxHp,mp,maxMp,lvl,alive,x,y,respawn` —— 与 Java Snap 的 hp.csv 同格式。
+/// respawn 恒为 -1：引擎那个值实测系统性偏大约 18 秒，下游本来就只用血量序列推复活。
+fn write_hp(w: &mut impl Write, obs: &Tracks) {
+    let mut rows: Vec<&HpRow> = obs.hp_rows.values().collect();
+    rows.sort_by(|a, b| (a.tick, a.handle).cmp(&(b.tick, b.handle)));
+    for r in rows {
+        let _ = writeln!(
+            w,
+            "{:.1},{},CDOTA_Unit_Hero_{},{},{},{:.0},{:.0},{},{},{:.0},{:.0},-1",
+            f64::from(r.tick) / TICKS_PER_SECOND,
+            r.handle,
+            r.short,
+            r.hp,
+            r.max_hp,
+            r.mana,
+            r.max_mana,
+            r.level,
+            r.alive,
+            r.x,
+            r.y
+        );
+    }
+}
+
+/// `name,entity_id,team,born,x,y,last,level` —— 与 Java Snap 的 ward.csv 同格式。
+fn write_wards(w: &mut impl Write, obs: &Tracks) {
+    let mut rows: Vec<&WardRow> = obs.wards.values().collect();
+    rows.sort_by(|a, b| a.born.partial_cmp(&b.born).unwrap_or(std::cmp::Ordering::Equal));
+    for r in rows {
+        let _ = writeln!(
+            w,
+            "{},{},{},{:.1},{:.0},{:.0},{:.1},1",
+            r.class, r.index, r.team, r.born, r.x, r.y, r.last
+        );
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 与 Dump.class 的 combat.jsonl 同字段。只写下游真正读的那几个，少写少错。
+fn write_combat(w: &mut impl Write, obs: &Tracks) {
+    for r in &obs.combat {
+        let _ = writeln!(
+            w,
+            "{{\"t\":{:.2},\"type\":\"{}\",\"atk\":\"{}\",\"tgt\":\"{}\",\"inf\":\"{}\",\"val\":{},\"at\":{},\"tt\":{},\"mdur\":{:.1},\"src\":\"{}\"}}",
+            r.t,
+            r.ty,
+            esc(&r.atk),
+            esc(&r.tgt),
+            esc(&r.inf),
+            r.val,
+            r.at,
+            r.tt,
+            r.mdur,
+            esc(&r.src)
+        );
+    }
 }

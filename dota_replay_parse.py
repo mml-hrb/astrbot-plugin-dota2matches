@@ -331,16 +331,31 @@ def _read_hp(path: str) -> dict[str, list[tuple]]:
     站起来了（Ember 52.5、Lion 51.8，那局零买活），偏大约 18 秒。
     真实复活时刻用 :func:`_death_span` 从血量序列里认。
     老版本的 hp.csv 只有 11 列、没有这一项，这里补 -1 兼容。
+
+    **本体与幻象在这里分家，不在导出端分。** 导出器把同一 tick 里该英雄的
+    每一个实体都写了出来（各自一行、各自带实体句柄），因为「哪条是本体」
+    需要跨采样点看才能判断，而汇出那一刻只能看到一帧。判据：
+
+    · 按 ``索引``（实体句柄）分组 —— 同一句柄跨采样点连续，这是硬身份；
+    · 取「该句柄见过的最大 maxHp」最高的那一组为本体；
+    · 并列时取采样点多的那一组（本体在场时间最长）。
+
+    ⚠️ 不能只按「当帧 maxHp 最大」挑行：满血幻象的 maxHp 与本体相同
+    （见 :func:`read_fine` 坑 1），单帧无法区分。分组后比的是「曾经达到的
+    血量上限」，幻象不会有更高的一刻，本体 25 级那天就压过去了。
     """
     series: dict[str, list[tuple]] = {}
     if not os.path.exists(path):
         return series
+    # npc -> 实体句柄 -> 该实体全部采样行
+    groups: dict[str, dict[int, list[tuple]]] = {}
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             parts = line.strip().split(",")
             if len(parts) not in (11, 12):
                 continue
             try:
+                handle = int(parts[1])
                 row = (float(parts[0]), int(parts[3]), int(parts[4]), int(parts[5]),
                        int(parts[6]), int(parts[7]), int(parts[8]),
                        float(parts[9]), float(parts[10]),
@@ -348,7 +363,14 @@ def _read_hp(path: str) -> dict[str, list[tuple]]:
             except ValueError:
                 continue
             npc = canon_npc(parts[2])
-            series.setdefault(npc, []).append(row)
+            groups.setdefault(npc, {}).setdefault(handle, []).append(row)
+    for npc, by_handle in groups.items():
+        if len(by_handle) == 1:
+            series[npc] = next(iter(by_handle.values()))
+            continue
+        best = max(by_handle.values(),
+                   key=lambda rows: (max(r[2] for r in rows), len(rows)))
+        series[npc] = best
     return series
 
 

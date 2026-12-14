@@ -1,42 +1,91 @@
-"""接线自检：run_tracks 产出 -> read_fine 解析 -> 关键指标。
+"""接线自检：导出器四产物 -> 分析层解析 -> 关键指标。
 
 不属于插件发布内容，验证完可删。
+
+    python tools/dota-tracks/selfcheck.py [demo] [临时目录]
+
+两个层次都测：
+
+1. **插件实际路径** ``run_tracks`` —— 只出 ``fine.csv``，喂 ``read_fine``。
+2. **全量路径** ``--out`` —— 四个产物一起出，量「导出端全量、分析端过滤」
+   是否真的成立（hp.csv 里幻象多，``_read_hp`` 收完后每个英雄只剩一组）。
 """
 import asyncio
+import collections
 import os
+import subprocess
 import sys
+import tempfile
 
-import dota_fight_html as H
-import dota_replay
-import dota_replay_parse as P
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+
+import dota_fight_html as H  # noqa: E402
+import dota_replay  # noqa: E402
+import dota_replay_parse as P  # noqa: E402
 
 DEM = sys.argv[1] if len(sys.argv) > 1 else (
     "D:/document/workbuddy/2026-10-16-15-47-44/.workbuddy/replay-lab/demo/m.dem"
 )
-OUT = sys.argv[2] if len(sys.argv) > 2 else (
-    "D:/code/astrbotPluginDota2/.workbuddy/fxprobe/demo/fine_wire.csv"
-)
+WORK = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="tracks_chk_")
+STRIDE = 2
 
 
-async def main():
-    binary = dota_replay.tracks_binary()
-    print("二进制:", binary)
-    assert binary, "tracks_binary() 没找到内置导出器"
-    await P.run_tracks(binary, DEM, OUT, stride=2)
-    print("产物:", os.path.getsize(OUT) // 1024, "KB")
+def check_fine(binary, out_csv):
+    """插件路径：只出 fine.csv。"""
+    asyncio.run(P.run_tracks(binary, DEM, out_csv, stride=STRIDE))
+    print("fine.csv:", os.path.getsize(out_csv) // 1024, "KB")
+    series, lvl = H.read_fine(out_csv)
+    assert len(series) == 10, "read_fine 只认出 %d 个英雄" % len(series)
+    xs = [v[3] for s in series.values() for v in s.values()]
+    ys = [v[4] for s in series.values() for v in s.values()]
+    print("  read_fine 英雄 %d | 等级 %s | 坐标 x=%.0f..%.0f y=%.0f..%.0f"
+          % (len(series), dict(list(lvl.items())[:3]), min(xs), max(xs), min(ys), max(ys)))
+    return series
 
 
-asyncio.run(main())
+def check_all(binary):
+    """全量路径：四个产物。"""
+    subprocess.run([binary, DEM, str(STRIDE), "--out", WORK], check=True,
+                   stdout=subprocess.DEVNULL)
+    for name in ("fine.csv", "hp.csv", "ward.csv", "combat.jsonl"):
+        p = os.path.join(WORK, name)
+        assert os.path.exists(p), "缺产物 %s" % name
+        print("  %-14s %6d KB" % (name, os.path.getsize(p) // 1024))
 
-series, lvl = H.read_fine(OUT)
-print("read_fine 英雄数:", len(series))
-print("等级:", dict(list(lvl.items())[:5]))
-for slug in sorted(series)[:3]:
-    seq = series[slug]
-    t0 = min(seq)
-    print(f"  {slug}: {len(seq)} 帧, 首帧 t={t0} -> {seq[t0]}")
+    # hp.csv 是「全量」：本体与幻象各占一行。
+    raw = collections.Counter()
+    ticks = collections.defaultdict(set)
+    with open(os.path.join(WORK, "hp.csv"), encoding="utf-8") as fh:
+        for line in fh:
+            p = line.split(",")
+            if len(p) < 12:
+                continue
+            raw[p[2]] += 1
+            ticks[round(float(p[0]), 1)].add(p[2])
+    hp = P._read_hp(os.path.join(WORK, "hp.csv"))
+    n_raw, n_kept = sum(raw.values()), sum(len(v) for v in hp.values())
+    print("  hp.csv 原始 %d 行 -> _read_hp 后 %d 行（幻象收敛 %.0f%%）"
+          % (n_raw, n_kept, 100 * (1 - n_kept / max(n_raw, 1))))
 
-# 同一份 dem 的 Java 基线（917 场外的那份）不在本机，只做自洽性检查：
-xs = [v[3] for s in series.values() for v in s.values()]
-ys = [v[4] for s in series.values() for v in s.values()]
-print("坐标范围 x=%.0f..%.0f y=%.0f..%.0f" % (min(xs), max(xs), min(ys), max(ys)))
+    assert len(hp) == 10, "_read_hp 只认出 %d 个英雄" % len(hp)
+    # 每个英雄的采样点数应当一致（全局对齐采样的直接证据）
+    counts = collections.Counter(len(v) for v in hp.values())
+    assert max(counts) - min(counts) <= 1, "采样点不齐：%s" % dict(counts)
+    # 每个时刻应当覆盖全部 10 个英雄（错相位采样会让它掉到 3~4）
+    full = sum(1 for names in ticks.values() if len(names) >= 10)
+    print("  采样时刻 %d 个，其中 %d 个覆盖全部英雄" % (len(ticks), full))
+    assert full >= len(ticks) - 2, "多数时刻没能覆盖十人，采样相位没对齐"
+
+    wards = P.read_wards(os.path.join(WORK, "ward.csv"), 0.0)
+    combat = P._read_combat(os.path.join(WORK, "combat.jsonl"))
+    print("  ward %d 条 | combat %d 条" % (len(wards), len(combat)))
+    return hp, combat, wards
+
+
+binary = dota_replay.tracks_binary()
+print("二进制:", binary)
+assert binary, "tracks_binary() 没找到内置导出器"
+check_fine(binary, os.path.join(WORK, "fine_plugin.csv"))
+print("全量产物 ->", WORK)
+check_all(binary)
+print("OK")
