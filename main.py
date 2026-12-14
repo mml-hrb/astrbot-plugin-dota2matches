@@ -2014,7 +2014,9 @@ class Dota2Plugin(Star):
         for player in players:
             pid = player.get("player_slot")
             try:
-                pid = int(pid) if int(pid) < 128 else int(pid) - 128
+                # Econ pid is global: radiant 0-4, dire 5-9. OpenDota's
+                # player_slot is radiant 0-4, dire 128-132 (offset +123).
+                pid = int(pid) if int(pid) < 128 else int(pid) - 123
             except (TypeError, ValueError):
                 continue
             row = by_pid.get(pid)
@@ -8217,7 +8219,9 @@ class Dota2Plugin(Star):
         # 不认版本号的话，旧缓存会被当成新数据用：复活倒计时永远算不出来，
         # 而且**不会报错**，只是数据静默变旧。
         marker = os.path.join(workdir, "cache_version")
-        want_version = "3"
+        # econ.csv was added after cache version 3; force one reparse so older
+        # replay folders cannot silently bypass local economic facts.
+        want_version = "4"
         if os.path.exists(combat_path):
             try:
                 with open(marker, encoding="utf-8") as fh:
