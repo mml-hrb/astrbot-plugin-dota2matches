@@ -31,16 +31,50 @@
 ## 用法
 
 ```bash
-dota-tracks <demo> [stride_ticks=1]
+dota-tracks <demo> [stride_ticks=1] [--out 目录]
 ```
 
 `stride_ticks` 是最小采样间隔（tick）。实测录像的 tick 增量为 2，
 所以 `stride=1` 得到 **1/15 秒**，`stride=3` 得到约 0.13 秒（Java Fine 是 0.1 秒）。
 
-- stdout：CSV，`t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y`
+两种输出：
+
+- **不给 `--out`**：stdout 出一份 `fine.csv`，`t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y`。
+  插件走的就是这条路（`run_tracks`），前端 `read_fine` 零改动。
+- **给 `--out 目录`**：一次解析写出四个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
+
+  | 文件 | 内容 | 采样 |
+  |---|---|---|
+  | `fine.csv` | 逐帧状态 | 按 `stride` |
+  | `hp.csv` | 状态快照（带实体句柄，含幻象） | 每 63 tick = 2.1 秒 |
+  | `ward.csv` | 眼位 | 事件触发 |
+  | `combat.jsonl` | 战斗日志 | 事件触发 |
+
 - stderr：诊断信息（耗时、tick 间隔分布、幻象数量）
 
 退出码：0 成功，2 参数缺失，1 解析失败。
+
+## 一条硬约定：导出端不做取舍
+
+导出器只负责**如实记录**，一个实体一行，一个事件一条，它看到什么写什么：
+
+- `hp.csv` 里同一 tick 的本体、幻象、分身**各占一行**，靠 `pid`（实体句柄）区分。
+  「哪条是本体」需要跨采样点才知道，单帧判断不了（满血幻象的 maxHp 与本体相同）。
+  分析层 `_read_hp` 才按句柄分组、取「曾经达到的最大 maxHp」最高者为本体。
+- `combat.jsonl` 里 `XP` / `GOLD` / `PURCHASE` 之类下游不分支的事件照写不误。
+  过滤发生在 `build_fight_block`，那里只认阵亡/控制/技能/道具四类。
+
+这么分的理由：导出端一过滤，分析层就再没有补救的余地；而导出端多写几行
+只是文件大一点（用户明确接受），信息丢了就是永久丢了。
+
+**降采样同理**：`hp.csv` 固定 2.1 秒一采，比这更稀就没法在分析层「抽一半」
+而不失真。喂给模型的密度由 `build_fight_block(density=...)` 决定，导出器不管。
+
+⚠️ 快照是**全局对齐**的：每 63 tick 把所有实体的当前状态一起拍一张。
+若让每个实体按自己的相位采，汇出来各英雄的时刻互相对不上，LLM 块里
+每行只剩三四个英雄（读起来像有人掉线）。间隔判据用「与上次相差」而不是
+`net_tick % 63 == 0` —— 录像 tick 增量是 2，全是偶数的序列碰不到奇数模数，
+采样率会莫名掉一半。
 
 ## 与 Java Fine 的差异（实测，同场 9079515339）
 
@@ -49,13 +83,15 @@ dota-tracks <demo> [stride_ticks=1]
 
 已知差异：
 
-1. **`lvl` 是终局等级**（每个 tick 同一个值），比 Java 的逐时刻等级高 1~2 级。
-   `read_fine` 取每个英雄最后出现的等级，所以显示会差 1~2 级；位置不受影响。
-   逐时刻等级需要从 `CDOTA_PlayerResource.m_vecPlayerTeamData.N.m_iLevel` 读，尚未实现。
-2. **幻象**：输出包含所有 handle（含幻象），数量比 Java 多。前端靠 `alive` 与
-   `maxHp` 判据挑本体，多数点一致；`monkey_king` / `juggernaut` 这类分身多的英雄
-   有少量帧选到不同分身。
-3. `pid` 列是实体 handle（Java 是玩家 ID）。前端不读这一列。
+1. **幻象比 Java 多**：`--out` 的 `hp.csv` / `fine.csv` 都含全部实体。前端
+   `read_fine` / `_read_hp` 各自挑本体，多数点一致；`monkey_king` / `juggernaut`
+   这类分身多的英雄有少量帧会选到不同分身（中位仍为 0）。
+2. `pid` 列是实体 handle（Java 是玩家 ID）。前端不读这一列，但分析侧靠它认本体。
+3. `combat.jsonl` 比 Java 少 `MODIFIER_STACK_EVENT` / `CRITICAL_DAMAGE` /
+   `ABILITY_TRIGGER` 三类（gem 的事件枚举里没有），约占 4%；
+   这三类在 `build_fight_block` 里本来就没有分支，不影响数据块。
+4. `ward.csv` 比 Java 少约四分之一（48 vs 63）。原因未查明，不影响结论
+   —— 视野段本来就只作地理参考。
 
 ## 重编
 
