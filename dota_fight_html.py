@@ -1698,6 +1698,39 @@ def attach_commentary(path, commentary):
         fh.write(html)
 
 
+def _combat_cast_location(event):
+    """Return an explicit world location carried by an ABILITY combat-log entry.
+
+    Dump.java exports CombatLogEntry.getLocationX/Y as top-level x/y fields.
+    Damage-event locations are hit positions and must not be confused with cast points.
+    """
+    if event.get("type") != "DOTA_COMBATLOG_ABILITY":
+        return None
+    try:
+        x, y = float(event["x"]), float(event["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (WORLD_MIN <= x <= WORLD_MAX and WORLD_MIN <= y <= WORLD_MAX):
+        return None
+    return {"x": x, "y": y}
+
+
+def _target_positions(target_indices, combat_t, heroes, series):
+    """Target hero coordinates sampled at cast time from the combat-axis Fine series."""
+    sample_axis_t = combat_t
+    result = []
+    for target_idx in sorted(set(target_indices)):
+        if target_idx < 0 or target_idx >= len(heroes):
+            continue
+        target_series = series.get(heroes[target_idx], {})
+        if not target_series:
+            continue
+        sample_t = min(target_series, key=lambda t: abs(t - sample_axis_t))
+        state = target_series[sample_t]
+        result.append({"g": target_idx, "x": state[3], "y": state[4]})
+    return result
+
+
 def build(
     match,
     t0,
@@ -1887,6 +1920,23 @@ def build(
                 file=sys.stderr,
             )
 
+    # DAMAGE 命中与可用坐标先建索引，供后续施法事件读取。
+    cast_hits = defaultdict(list)
+    cast_positions = defaultdict(list)
+    for event_t, event in combat:
+        typ = event.get("type")
+        attacker = norm_npc(event.get("atk"))
+        ability = str(event.get("inf") or "")
+        target = norm_npc(event.get("tgt"))
+        if typ == "DOTA_COMBATLOG_DAMAGE" and attacker in idx and target in idx and ability:
+            cast_hits[(idx[attacker], ability)].append((event_t, idx[target]))
+        if typ == "DOTA_COMBATLOG_ABILITY" and attacker in idx and ability:
+            location = _combat_cast_location(event)
+            if location:
+                cast_positions[(idx[attacker], ability)].append(
+                    (event_t, typ, location["x"], location["y"])
+                )
+
     # ---------------- 事件 ----------------
     spells, items, kills, mods = [], [], [], []
     for t, e in combat:
@@ -1899,13 +1949,37 @@ def build(
         inf = str(e.get("inf") or "")
         if typ == "DOTA_COMBATLOG_ABILITY":
             if atk in idx:
+                caster_idx = idx[atk]
+                # CombatLogEntry 的 getLocationX/Y 是顶层字段 x/y，不是 pos/location。
+                hit_targets = cast_hits.get((caster_idx, inf), [])
+                nearby_hits = [(hit_t, g) for hit_t, g in hit_targets if -0.15 <= hit_t - t <= 0.9]
+                if tgt in idx:
+                    target_indices = [idx[tgt]]
+                elif nearby_hits:
+                    first_hit = min(hit_t for hit_t, _ in nearby_hits)
+                    target_indices = sorted({g for hit_t, g in nearby_hits if hit_t <= first_hit + 0.12})
+                else:
+                    target_indices = []
+                target_positions = _target_positions(target_indices, t, heroes, series)
+                position = cast_positions.get((caster_idx, inf), [])
+                pos_candidates = [(abs(pos_t - t), pos_t, px, py)
+                                  for pos_t, _, px, py in position
+                                  if abs(pos_t - t) <= 0.05]
+                cast_pos = None
+                if pos_candidates:
+                    _, _, px, py = min(pos_candidates)
+                    cast_pos = {"x": px, "y": py}
+                target_point = cast_pos or (target_positions[0] if len(target_positions) == 1 else None)
                 spells.append(
                     {
                         "t": rel,
-                        "c": idx[atk],
+                        "c": caster_idx,
                         "n": spell_cn(inf),
                         "raw": inf,
-                        "tg": [idx[tgt]] if tgt in idx else [],
+                        "tg": target_indices,
+                        "target_positions": target_positions,
+                        "x": target_point["x"] if target_point else None,
+                        "y": target_point["y"] if target_point else None,
                     }
                 )
         elif typ == "DOTA_COMBATLOG_ITEM":

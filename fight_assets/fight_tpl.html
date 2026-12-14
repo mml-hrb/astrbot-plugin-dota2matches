@@ -672,9 +672,14 @@ function heroSX(h, i) {
 }
 
 /** 命中点：优先取目标**当时**的位置，没有目标返回 null */
-function hitPointOf(fx, i) {
+function castPointOf(spell, fx) {
+  // 高帧导出器补充的落点或目标英雄的施法时坐标。
+  if (spell && Number.isFinite(spell.x) && Number.isFinite(spell.y)) return W2S(spell.x, spell.y);
+  const sample = (fx.target_positions || []).find(p => p.g === fx.g) ||
+                 ((fx.target_positions || []).length === 1 ? fx.target_positions[0] : null);
+  if (sample && Number.isFinite(sample.x) && Number.isFinite(sample.y)) return W2S(sample.x, sample.y);
   if (fx.g == null || fx.g < 0) return null;
-  return heroSX(SLUG_OF[fx.g], i);
+  return heroSX(SLUG_OF[fx.g], fi(Math.max(0, fx.t)));
 }
 
 /** 空中层形态：必须压在头像上面画，否则团战里被头像吃掉 */
@@ -1138,6 +1143,7 @@ function drawFxLayer(i, air) {
     const focus = dimming && isHighlighted(fx, skillHl);
     // 每轮重新赋值：下面分支里有很多 continue，靠循环入口复位比逐处复位可靠。
     g.globalAlpha = dimming && !focus ? dimAlpha(fx, skillHl) : 1;
+    const spell = (D.spells || []).find(s => s.c === fx.c && Math.abs(s.t - fx.t) < 0.3 && (!fx.n || s.n === fx.n));
 
     const life = fxLife(fx);
     const age = cur - fx.t;
@@ -1151,7 +1157,7 @@ function drawFxLayer(i, air) {
     if (!cp) continue;
 
     // 场地形态锁定事件时记录的目标位置；弹道仍可追随明确目标。
-    const tp = hitPointOf(fx, ['aoe', 'cone', 'line', 'point'].includes(fx.f) ? fi(Math.max(0, fx.t)) : i);
+    const tp = castPointOf(spell, fx);
     const col = hueOf(fx.h);
     const rgbB = hex2rgb(col[1]), rgbA = hex2rgb(col[0]);
     const U = fxU();
