@@ -49,12 +49,10 @@ class DemEconTests(unittest.TestCase):
             rows = econ.read_econ(path)
         facts = econ.aggregate_econ(rows)
         match = {"players": [{"player_slot": s, "hero_id": s} for s in (0, 1, 128, 129)]}
-        # Test the OpenDota player_slot -> global econ pid convention.
+        # OpenDota slots 0-4 are Radiant; 128-132 map to global econ pid 5-9.
         slots = [int(p["player_slot"]) if int(p["player_slot"]) < 128 else int(p["player_slot"]) - 123 for p in match["players"]]
         self.assertEqual(slots, [0, 1, 5, 6])
         self.assertEqual(facts["players"][5]["team"], 3)
-        # Radiant slot 0-4 maps directly, Dire slot 128-132 maps to global pid 5-9.
-        self.assertEqual([s if s < 128 else s - 123 for s in (0, 1, 128, 129)], [0, 1, 5, 6])
         self.assertEqual(facts["players"][5]["last_hits"], 140)
         self.assertEqual(facts["players"][5]["kills"], 5)
         self.assertGreater(facts["players"][5]["gpm"], 0)

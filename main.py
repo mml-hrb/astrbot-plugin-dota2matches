@@ -2008,7 +2008,7 @@ class Dota2Plugin(Star):
         rows = dota_replay_parse.read_econ(path)
         if not rows:
             return
-        facts = dota_replay_parse.aggregate_econ(rows, duration=match.get("duration"))
+        facts = dota_replay_parse.aggregate_econ(rows)
         players = [p for p in match.get("players") or [] if isinstance(p, dict)]
         by_pid = facts["players"]
         for player in players:
