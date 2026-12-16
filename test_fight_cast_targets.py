@@ -7,15 +7,15 @@ import dota_fight_html as renderer
 class CastTargetPositionTests(unittest.TestCase):
     def test_dump_ability_xy_is_a_direct_cast_location(self):
         event = {"type": "DOTA_COMBATLOG_ABILITY", "x": 18000, "y": 19000}
-        self.assertEqual(renderer._combat_cast_location(event), {"x": 18000.0, "y": 19000.0})
+        self.assertEqual(renderer._combat_event_location(event), {"x": 18000.0, "y": 19000.0})
 
-    def test_damage_xy_is_not_misreported_as_cast_point(self):
+    def test_damage_event_location_is_extracted_as_hit_point_candidate(self):
         event = {"type": "DOTA_COMBATLOG_DAMAGE", "x": 18000, "y": 19000}
-        self.assertIsNone(renderer._combat_cast_location(event))
+        self.assertEqual(renderer._combat_event_location(event), {"x": 18000.0, "y": 19000.0})
 
     def test_combat_location_outside_map_is_rejected(self):
         event = {"type": "DOTA_COMBATLOG_ABILITY", "x": 100, "y": 100}
-        self.assertIsNone(renderer._combat_cast_location(event))
+        self.assertIsNone(renderer._combat_event_location(event))
     def test_target_hero_coordinates_are_sampled_at_cast_time(self):
         series = {
             "lina": {10.0: (100, 100, 0, 1000, 1000)},

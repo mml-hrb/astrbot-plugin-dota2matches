@@ -20,7 +20,7 @@
   取第一个可用的。写死某个 id 的话，别人装下来必然失败。
 * **没有嵌入模型不是错误。** 这是最常见的情况（很多部署没有嵌入服务），
   此时**静默跳过**，画像仍然只喂复盘 —— 功能少一块，但不能报错、不能刷屏。
-* **不阻塞启动。** 建库要发 127 次嵌入请求（首次约 40 秒）。放在启动路径上
+* **不阻塞启动。** 建库要逐个英雄发嵌入请求（当前 128 次，首次约 40 秒）。放在启动路径上
   必须用后台任务，否则「AstrBot 启动完成」会晚一分钟。
 """
 
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,7 @@ CHUNK_OVERLAP = 0
 
 #: 入库时给知识库写的说明。
 KB_DESCRIPTION = (
-    "Dota2 127 个英雄的人工画像：常见打法、克制与被克制、什么算失职。"
+    "Dota2 全英雄的人工画像：常见打法、克制与被克制、什么算失职。"
     "由插件自动建立与维护。"
 )
 
@@ -227,7 +228,17 @@ async def ensure(
         return False, "本地没有英雄画像数据，跳过建库"
 
     if marker_path is not None and marker_path.exists() and not force:
-        return False, "已建过库（找到 marker），跳过"
+        # marker 里记着上次入库时的画像总条数。条数没变才是真的建全了；
+        # 发版新增英雄时总条数会变（127 → 128），这时不能直接跳过 ——
+        # 否则老用户已有的知识库永远缺新英雄那一篇。继续往下按 doc_name
+        # 逐条比：已有文档照旧跳过，缺的那篇补进去，最后更新 marker。
+        try:
+            marker_text = marker_path.read_text(encoding="utf-8")
+        except OSError:
+            marker_text = ""
+        m = re.search(r"^total=(\d+)\s*$", marker_text, re.M)
+        if m and int(m.group(1)) == len(profiles):
+            return False, "已建过库（找到 marker），跳过"
 
     pm = getattr(kb_manager, "provider_manager", None)
     ep = pick_embedding_provider(pm)

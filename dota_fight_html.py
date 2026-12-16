@@ -1698,13 +1698,9 @@ def attach_commentary(path, commentary):
         fh.write(html)
 
 
-def _combat_cast_location(event):
-    """Return an explicit world location carried by an ABILITY combat-log entry.
-
-    Dump.java exports CombatLogEntry.getLocationX/Y as top-level x/y fields.
-    Damage-event locations are hit positions and must not be confused with cast points.
-    """
-    if event.get("type") != "DOTA_COMBATLOG_ABILITY":
+def _combat_event_location(event):
+    """Extract a map-valid location exported by Dump.java, if present."""
+    if event.get("type") not in ("DOTA_COMBATLOG_ABILITY", "DOTA_COMBATLOG_DAMAGE"):
         return None
     try:
         x, y = float(event["x"]), float(event["y"])
@@ -1930,8 +1926,8 @@ def build(
         target = norm_npc(event.get("tgt"))
         if typ == "DOTA_COMBATLOG_DAMAGE" and attacker in idx and target in idx and ability:
             cast_hits[(idx[attacker], ability)].append((event_t, idx[target]))
-        if typ == "DOTA_COMBATLOG_ABILITY" and attacker in idx and ability:
-            location = _combat_cast_location(event)
+        if typ in ("DOTA_COMBATLOG_ABILITY", "DOTA_COMBATLOG_DAMAGE") and attacker in idx and ability:
+            location = _combat_event_location(event)
             if location:
                 cast_positions[(idx[attacker], ability)].append(
                     (event_t, typ, location["x"], location["y"])
@@ -1962,14 +1958,25 @@ def build(
                     target_indices = []
                 target_positions = _target_positions(target_indices, t, heroes, series)
                 position = cast_positions.get((caster_idx, inf), [])
-                pos_candidates = [(abs(pos_t - t), pos_t, px, py)
-                                  for pos_t, _, px, py in position
-                                  if abs(pos_t - t) <= 0.05]
+                direct_candidates = [(abs(pos_t - t), pos_t, px, py)
+                                      for pos_t, event_type, px, py in position
+                                      if event_type == "DOTA_COMBATLOG_ABILITY" and abs(pos_t - t) <= 0.05]
                 cast_pos = None
-                if pos_candidates:
-                    _, _, px, py = min(pos_candidates)
+                if direct_candidates:
+                    _, _, px, py = min(direct_candidates)
                     cast_pos = {"x": px, "y": py}
-                target_point = cast_pos or (target_positions[0] if len(target_positions) == 1 else None)
+                # Damage location is a hit point. Use only the first hero-hit instant if no
+                # direct ABILITY location was present; never turn later DoT ticks into cast points.
+                first_hit_t = min((hit_t for hit_t, _ in hit_targets
+                                   if -0.15 <= hit_t - t <= 0.9), default=None)
+                hit_candidates = [(hit_t, px, py) for hit_t, event_type, px, py in position
+                                  if event_type == "DOTA_COMBATLOG_DAMAGE"
+                                  and first_hit_t is not None and abs(hit_t - first_hit_t) <= 0.05]
+                hit_point = None
+                if hit_candidates:
+                    _, px, py = min(hit_candidates)
+                    hit_point = {"x": px, "y": py}
+                target_point = cast_pos or hit_point or (target_positions[0] if len(target_positions) == 1 else None)
                 spells.append(
                     {
                         "t": rel,

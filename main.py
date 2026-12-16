@@ -3860,7 +3860,14 @@ class Dota2Plugin(Star):
         action = parts[-1] if parts else ""
 
         if action in {"重建", "rebuild", "重灌", "刷新"}:
-            yield event.plain_result("开始重建英雄画像知识库（127 条，约需一分钟）……")
+            _n = len(
+                dota_hero_kb_ingest.load_profiles(
+                    Path(__file__).resolve().parent, self.data_dir
+                )
+            )
+            yield event.plain_result(
+                "开始重建英雄画像知识库（%d 条，约需一分钟）……" % _n
+            )
             msg = await self._build_hero_kb(force=True)
             yield event.plain_result(msg)
             return
@@ -10583,7 +10590,7 @@ class Dota2Plugin(Star):
     def _ensure_hero_kb(self) -> None:
         """后台试着建库（幂等、不阻塞启动、失败不影响任何功能）。
 
-        ⚠️ **为什么必须是后台任务**：首次建库要发 127 次嵌入请求，实测约 40 秒。
+        ⚠️ **为什么必须是后台任务**：首次建库要为每个英雄发一次嵌入请求（当前 128 条，实测约 40 秒）。
         同步跑会把「AstrBot 启动完成」整体推迟这么久，而这件事**不是必需品** ——
         建不起来，画像照旧只喂复盘，功能少一块而已。所以丢给事件循环，
         启动路径不 await 它。
