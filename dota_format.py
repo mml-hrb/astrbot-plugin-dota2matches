@@ -1726,6 +1726,12 @@ def summarize_player_curve(player: dict, step: int = 3) -> list[str]:
         ("xp_t", "逐分钟累计经验"),
         ("lh_t", "逐分钟累计补刀"),
         ("dn_t", "逐分钟累计反补"),
+        ("net_worth_t", "DEM净资产"),
+        ("dem_gold_t", "DEM累计金钱"),
+        ("dem_xp_t", "DEM累计经验"),
+        ("dem_lh_t", "DEM累计补刀"),
+        ("dem_dn_t", "DEM累计反补"),
+        ("dem_net_worth_t", "DEM净资产"),
         ("hero_damage_t", "逐分钟累计英雄伤害"),
     ]
     for key, title in pairs:
@@ -2555,6 +2561,14 @@ def _player_row(
 
     # 受伤/死亡相关的进阶字段：只有完整解析才有，缺失时整段不输出
     extras: list[str] = []
+    income = player.get('dem_income')
+    if income:
+        extras.append('DEM 收入分项 ' + '、'.join(
+            f'{label}{income[key]}' for label, key in (
+                ('兵线', 'creep_gold'), ('英雄', 'hero_gold'), ('野怪', 'neutral_gold'),
+                ('建筑', 'building_gold'), ('其他', 'other_gold'), ('翻盘', 'comeback_gold')
+            )))
+        extras.append(f"买活支出 {income['gold_spent_buyback']}")
     gold_reasons = _breakdown_text(player.get("gold_reasons"), 3, labels=GOLD_REASONS)
     if gold_reasons:
         extras.append(f"经济来源 {gold_reasons}")
@@ -2924,10 +2938,9 @@ def build_match_data_text(
     dire_buyback = sum(
         len(p.get("buyback_log") or []) for p in dire if isinstance(p, dict)
     )
-    lines.append(
-        f"一血时间: {fmt_clock(match.get('first_blood_time'))}"
-        f"　买活次数: 天辉 {radiant_buyback}/夜魇 {dire_buyback}"
-    )
+    lines.append(f"一血时间: {fmt_clock(match.get('first_blood_time'))}")
+    if players and all(isinstance(p.get('buyback_log'), list) for p in players):
+        lines.append(f"买活次数: 天辉 {radiant_buyback}/夜魇 {dire_buyback}")
     region = match.get("region")
     cluster = match.get("cluster")
     if match.get("patch"):
@@ -2952,6 +2965,13 @@ def build_match_data_text(
         )
     _parsed, _parsed_note = parsed_state(match)
     lines.append(f"数据完整度: {_parsed_note}")
+    dem_facts = match.get("_dem_econ")
+    if isinstance(dem_facts, dict) and dem_facts.get("minutes"):
+        line = ("本地 DEM 经济/发育数据：净资产、累计收入/经验、补刀/反补、买活与 K/D/A；"
+                "逐分钟曲线由约2.1秒 econ.csv 快照取每分钟最近样本生成。")
+        if dem_facts.get("xpm_limited_by_level_cap"):
+            line += " 满级玩家累计经验封顶，XPM可能偏低。"
+        lines.append(line)
     integrity = match_integrity_text(match)
     if integrity:
         lines.append(integrity)
@@ -3188,6 +3208,13 @@ def build_match_data_text(
             lines.append(
                 "注意: 本场尚未被解析，请避免对「具体时间点的决策」下结论。"
             )
+    elif dem_facts:
+        lines.append(
+            "本地 DEM 经济数据已提供；其他来源字段只在上文实际出现时引用，"
+            "不得把未提供的团战、出装、视野、加点或关键事件当作零贡献。"
+        )
+        if gaps:
+            lines.append('其他数据缺少：' + '、'.join(gaps) + '。')
     elif match.get("_stratz"):
         # STRATZ 链路现在能给出加点（含天赋）、伤害类型分解与控制数据，
         # 但仍然**没有**逐技能命中率、塔的路名与等级、对局内聊天文本。
@@ -3302,6 +3329,13 @@ def _match_has_timeseries(match: dict) -> bool:
     for player in match.get("players") or []:
         if isinstance(player, dict) and player.get("gold_t"):
             return True
+    dem = match.get("_dem_econ")
+    if isinstance(dem, dict) and dem.get("minutes") and any(
+        isinstance(player, dict) and player.get("net_worth_t") and player.get("gold_t")
+        and player.get("xp_t") and player.get("lh_t") and player.get("dn_t")
+        for player in match.get("players") or []
+    ):
+        return True
     return False
 
 
@@ -3312,7 +3346,7 @@ def _has_timeseries(players: list[dict]) -> bool:
     不会误判成「未解析」。
     """
     for player in players:
-        if player.get("gold_t"):
+        if player.get("gold_t") or player.get("net_worth_t"):
             return True
     return False
 
@@ -3329,6 +3363,14 @@ def parsed_gaps(match: dict) -> list[str]:
         return ["全部解析产物"]
     players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
     gaps: list[str] = []
+    has_dem_curve = bool(
+        isinstance(match.get("_dem_econ"), dict)
+        and match["_dem_econ"].get("minutes")
+        and all(p.get("net_worth_t") and p.get("gold_t") and p.get("xp_t")
+                and p.get("lh_t") and p.get("dn_t") for p in players)
+    )
+    if has_dem_curve:
+        return []
     if not any(p.get("gold_t") for p in players):
         gaps.append("逐分钟经济曲线")
     if not match.get("teamfights"):
@@ -3367,6 +3409,13 @@ def parsed_state(match: dict) -> tuple[bool, str]:
         return False, "未知（无数据）"
 
     players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
+    dem = match.get("_dem_econ")
+    has_dem_curve = isinstance(dem, dict) and dem.get('minutes') and all(
+        p.get("net_worth_t") and p.get("gold_t") and p.get("xp_t")
+        and p.get("lh_t") and p.get("dn_t") for p in players
+    )
+    if has_dem_curve:
+        return True, f"已解析（本地 DEM：{len(players)} 人经济与发育曲线，至第 {dem['minutes']} 分钟）"
     has_player_curve = any(p.get("gold_t") for p in players)
     has_teamfights = bool(match.get("teamfights"))
     has_objectives = bool(match.get("objectives"))

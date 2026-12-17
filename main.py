@@ -802,16 +802,13 @@ HELP_TEXT = """🎮 Dota2 数据查询助手（数据来源：STRATZ / OpenDota 
 /d2 战绩 [场次] [目标]　　　　 查看最近战绩（默认 20 场）
 /d2 分析 [场次] [目标]　　　　 AI 分析近期表现与打法风格
 /d2 单场 <比赛ID> [焦点玩家/英雄]　AI 深度复盘单场比赛
-　　　　（未解析时自动催解析并等待，最多 10 分钟；
-　　　　　等满仍未解析就自动改用现有数据出一份基础数据版报告）
-　　　　（加 skip 可跳过等待，立刻用现有数据出报告）
-/d2 催解析 <比赛ID>　　　　　 只催 OpenDota 解析这局，不等结果
+　　　　（优先获取录像并用本地 dota-tracks 解析，不依赖 OpenDota 的异步解析状态）
+　　　　（加 skip 不启动后台 DEM 解析，只用已有比赛数据和本地缓存）
+/d2 催解析 <比赛ID>　　　　　 可选：向 OpenDota 提交解析申请，不等结果
 /d2 进度　　　　　　　　　　 看本会话的分析任务跑到哪一步了
 
-　复盘和团战都是后台任务（等解析十几分钟、生成几分钟），等的时候随时
-　可以用 `/d2 进度` 看一眼：在跑的显示已跑多久、卡在哪一步；已结束的
-　显示成没成、为什么没成。插件重启过的话，没跑完的任务也会留一条记录，
-　不会「等了半天发现它早就没了」。
+　复盘和团战解析都在后台运行；`/d2 进度` 可查看本地录像获取、DEM解析、报告生成等阶段。
+　插件重启或任务失败时，进度记录会说明任务是否中断及原因。
 
 　「这个英雄现在怎么玩」不用记指令，直接说人话：
 　　`dota2助手 敌法师这版本怎么玩`　→ 高分段位置分布与场均、对线优劣、
@@ -883,15 +880,12 @@ HELP_TEXT = """🎮 Dota2 数据查询助手（数据来源：STRATZ / OpenDota 
 · 填完用 `/d2 模型测试` 自检一次，会回显接口地址、模型名、耗时和具体错误；
 · 配了专用 Key 但调用失败时，默认会自动回退到 AstrBot 的模型。
 
-关于解析（AI 复盘质量的关键）：
-· OpenDota 收录一场比赛 ≠ 解析完这场比赛的录像。只有解析完成才有逐分钟
-  经济、团战、出装这些数据，AI 复盘才有质量；
-· `/d2 单场 <比赛ID>` 遇到未解析的局会自动提交解析申请，之后每分钟检查一次，
-  解析完成就把报告发到本会话，最多等 10 分钟；**等满 10 分钟仍未解析时不会空手而归**
-  —— 会自动改用现有数据出一份基础数据版报告（报告头部会标注数据完整度），
-  等解析好之后再发一次 `/d2 单场 <比赛ID>` 就能拿到完整版；
-· 不想等就加 `skip`：`/d2 单场 <比赛ID> skip` 立刻用基础数据出报告；
-· 想先排上队、晚点再看，用 `/d2 催解析 <比赛ID>`。
+关于录像解析：
+· `/d2 单场 <比赛ID>` 会优先获取 Valve replay，并由插件内置的 `dota-tracks` 在本地解析；不依赖 OpenDota 已解析状态，也无需用户配置 JRE。
+· 本地解析成功后，经济、补刀、净资产、K/D/A、装备、战斗与视野快照来自 DEM 导出；OpenDota/STRATZ 仍用于比赛基本信息、玩家和英雄映射。
+· 若 replay 暂不可获取，任务会报告具体原因；不会把“没有本地 DEM 数据”伪装成完整复盘。
+· `skip` 不启动后台下载/解析，只使用已有比赛数据与本地缓存。
+· `/d2 催解析 <比赛ID>` 仍是可选操作：向 OpenDota 提交解析申请，不能代替本地 DEM 解析，也不保证录像马上可下载。
 
 自然语言（不用记指令）：
 · 直接说人话也能用，但**开头要带上唤醒词「dota2助手」**，例如
@@ -1622,7 +1616,7 @@ class Dota2Plugin(Star):
         都要带一个「成没成、为什么」，否则任务结束时就说不清结果。
         """
         job = self._job_begin_match(
-            umo, match_id, uid, stage="已受理，准备检查解析状态"
+            umo, match_id, uid, stage="已受理，准备获取比赛录像并解析本地 DEM"
         )
         current = asyncio.current_task()
         if current is not None:
@@ -1656,8 +1650,13 @@ class Dota2Plugin(Star):
         workdir = os.path.join(engine, "replays", str(match_id))
         os.makedirs(workdir, exist_ok=True)
         required = ("combat.jsonl", "hp.csv", "items.csv", "econ.csv")
-        if all(os.path.isfile(os.path.join(workdir, name)) and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required):
+        cache_version = Path(workdir, "cache_version")
+        if (cache_version.is_file() and cache_version.read_text(encoding="utf-8").strip() == "4"
+                and all(os.path.isfile(os.path.join(workdir, name))
+                        and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required)):
+            logger.info(f"[dota2] 比赛 {match_id} 命中本地 DEM 缓存（econ.csv等产物齐全）")
             return True
+        self._jobs.stage("正在获取比赛录像地址")
         url = await self._match_replay_url(match, match_id)
         if not url:
             logger.warning(f"[dota2] 比赛 {match_id} 没有可用 replay URL，跳过本地 DEM 解析")
@@ -1665,6 +1664,7 @@ class Dota2Plugin(Star):
         demo = os.path.join(workdir, "m.dem")
         packed = os.path.join(workdir, "m.dem.bz2")
         if not os.path.exists(demo):
+            self._jobs.stage("正在下载并解压比赛录像")
             await dota_replay_parse.download_replay(url, packed)
             dota_replay_parse.unpack_replay(packed, demo)
             try:
@@ -1673,7 +1673,10 @@ class Dota2Plugin(Star):
                 pass
         tracks = dota_replay.tracks_binary()
         if tracks:
+            self._jobs.stage("正在本地解析 DEM，提取经济、装备与战斗记录")
             await dota_replay_parse.run_tracks_all(tracks, demo, workdir, stride=2, skip_fine=True)
+            Path(workdir, "cache_version").write_text("4", encoding="utf-8")
+            self._schedule_cache_prune(match_id)
         else:
             java = self._replay_runtime().java
             await dota_replay_parse.run_java(java, engine, "Snap", [demo, os.path.join(workdir, "hp.csv"), os.path.join(workdir, "ward.csv")])
@@ -1707,22 +1710,21 @@ class Dota2Plugin(Star):
         Returns:
             ``(是否给用户交付了东西, 说明)``。说明只用于台账，不是给用户看的正文。
         """
-        # Local DEM is authoritative; OpenDota's asynchronous parse queue is no
-        # longer a prerequisite for replay-backed reports.
-        self._jobs.stage("正在下载并解析本地 DEM")
+        self._jobs.stage("正在检查本地录像缓存")
         try:
-            local_ok = await self._ensure_local_replay({"match_id": match_id}, match_id)
+            match = await self.api.get_match(match_id)
+            if match and match.get("players") and await self._ensure_local_replay(match, match_id):
+                self._jobs.stage("正在核对双方阵容和本地经济快照")
+                if not self._attach_dem_econ(match, match_id):
+                    logger.warning(f"[dota2] 比赛 {match_id} 本地快照不完整，使用备用数据源")
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[dota2] 本地 DEM 解析失败，回退旧解析等待流程：{exc}")
-            local_ok = False
-        if local_ok:
-            try:
-                match = await self.api.get_match(match_id)
-            except Exception:
-                match = {"match_id": match_id, "players": []}
-            return await self._analyze_match_data(umo=umo, match_id=match_id,
-                                                  match=match, focus_ids=focus_ids,
-                                                  focus_names=focus_names)
+            logger.warning(f"[dota2] 本地录像不可用，切换备用解析：{exc}")
+            match = None
+        if match and match.get("_dem_econ"):
+            return await self._analyze_match_data(
+                umo=umo, match_id=match_id, match=match,
+                focus_ids=focus_ids, focus_names=focus_names,
+            )
 
         options = self._parse_wait_options()
         interval = int(options["check_interval"])
@@ -1731,9 +1733,9 @@ class Dota2Plugin(Star):
         submit = bool(self.cfg("parse_submit_request", True))
         minutes = max(1, round(timeout / 60))
 
-        self._jobs.stage("排队等待解析名额（同一时刻只跑若干个）")
+        self._jobs.stage("本地录像不可用，排队查询备用数据源")
         async with self._parse_semaphore():
-            self._jobs.stage("等待解析（数据源每几分钟才会更新一次）")
+            self._jobs.stage("正在等待备用数据源补充解析结果")
             try:
                 result = await dota_parse.wait_for_parse(
                     self.api,
@@ -1919,13 +1921,11 @@ class Dota2Plugin(Star):
         left = max(0.0, limit_minutes * 60 - elapsed)
         # 每分钟的这条播报同时也是台账的心跳：用户查 `/d2 进度` 时看到的
         # 「第 3 次检查、已等 3 分」就是从这儿来的。
-        self._jobs.stage(
-            f"等待解析（第 {checks} 次检查，已等 {_fmt_clock(elapsed)}）",
-            key=self._job_key_match(umo, match_id),
-        )
+        stage = f"本地录像不可用，等待备用数据源（第 {checks} 次检查，已等 {_fmt_clock(elapsed)}）"
+        self._jobs.stage(stage, key=self._job_key_match(umo, match_id))
         await self._parse_notify(
             umo,
-            f"⏳ 比赛 {match_id} 解析进度（第 {checks} 次检查，已等待 "
+            f"⏳ 比赛 {match_id} 备用数据源解析进度（第 {checks} 次检查，已等待 "
             f"{_fmt_clock(elapsed)}，剩余最多 {_fmt_clock(left)}）：{state.describe()}",
         )
 
@@ -1958,11 +1958,7 @@ class Dota2Plugin(Star):
             heroes, items = {}, {}
 
         focus_ids = [int(i) for i in (focus_ids or []) if int(i or 0)]
-        # The bundled dota-tracks parser is the authoritative source for
-        # economy/CS/net-worth facts. Attach its latest snapshots before the
-        # prompt is built; OpenDota parsed-match fields remain optional fallback.
-        self._attach_dem_econ(match, match_id)
-        self._jobs.stage("正在整理这一场的数据并拼提示词")
+        self._jobs.stage("正在整理比赛数据")
         headline, prompt = await self._build_match_prompt(
             match=match,
             heroes=heroes,
@@ -2001,35 +1997,19 @@ class Dota2Plugin(Star):
         await self._send_chunked(umo, note, label="说明")
         return False, "模型没出正文，已发失败说明"
 
-    def _attach_dem_econ(self, match: dict, match_id: int) -> None:
-        """Merge cached econ.csv facts into match player rows without network calls."""
+    def _attach_dem_econ(self, match: dict, match_id: int) -> bool:
+        """Attach cached econ.csv facts/curves; return False when no valid local data."""
         workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
-        path = os.path.join(workdir, "econ.csv")
-        rows = dota_replay_parse.read_econ(path)
-        if not rows:
-            return
-        facts = dota_replay_parse.aggregate_econ(rows)
-        players = [p for p in match.get("players") or [] if isinstance(p, dict)]
-        by_pid = facts["players"]
-        for player in players:
-            pid = player.get("player_slot")
-            try:
-                # Econ pid is global: radiant 0-4, dire 5-9. OpenDota's
-                # player_slot is radiant 0-4, dire 128-132 (offset +123).
-                pid = int(pid) if int(pid) < 128 else int(pid) - 123
-            except (TypeError, ValueError):
-                continue
-            row = by_pid.get(pid)
-            if not row:
-                continue
-            for source, target in (("nw", "net_worth"), ("last_hits", "last_hits"),
-                                   ("denies", "denies"), ("kills", "kills"),
-                                   ("deaths", "deaths"), ("assists", "assists"),
-                                   ("gpm", "gold_per_min"), ("xpm", "xp_per_min")):
-                if row.get(source) is not None:
-                    player[target] = row[source]
-            player["dem_econ_source"] = "econ.csv"
-            player["dem_econ_quality"] = row.get("xpm_quality", "derived")
+        if match.get("_dem_econ"):
+            return True
+        try:
+            rows = dota_replay_parse.read_econ(
+                os.path.join(workdir, "econ.csv"), duration=match.get("duration"),
+            )
+            return dota_replay_parse.attach_econ(match, rows)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning(f"[dota2] 比赛 {match_id} 经济快照不可用：{exc}")
+            return False
 
     async def _generate_report_for_umo(self, umo: str, prompt: str) -> str | None:
         """在指定会话下调用大模型生成报告（供后台任务使用）。"""
@@ -2345,6 +2325,10 @@ class Dota2Plugin(Star):
         # 没点名就沿用它。第一步可能是**手动指定**的（「以祈求者为主视角」），
         # 那个人和「本会话绑定」没有必然关系，所以只能照实际用的记下来。
         self._remember_report_focus(umo, match_id, focus_ids, focus_names)
+        self._attach_dem_econ(match, match_id)
+        _, parsed_note = parsed_state(match)
+        self._jobs.stage(f"整理复盘数据：{parsed_note}")
+        logger.info(f"[dota2] 比赛 {match_id} 报告数据完整度：{parsed_note}")
         headline = self.match_headline(match, heroes, focus_ids or None, focus_names)
         extra_context = await self._build_recent_context(
             match_id, focus_ids, focus_names, heroes
@@ -3832,11 +3816,10 @@ class Dota2Plugin(Star):
     @d2.command("progress", alias={"进度", "分析进度", "跑哪了", "在跑什么"})
     @take_over_event
     async def d2_progress(self, event: AstrMessageEvent):
-        """查看本会话的分析任务跑到哪一步了：/d2 进度
+        """查看本会话单场 DEM 解析、团战解析与报告生成任务的阶段：/d2 进度。
 
-        复盘与团战都是后台任务（等解析十几分钟、生成几分钟），只发零散的
-        进度消息时，用户分不清「还在跑」和「早就挂了」。这份台账是那条链路
-        唯一的可查询状态，也负责把「插件重启导致任务没了」如实说出来。
+        台账记录本地录像获取、dota-tracks 解析、阵容整理和报告生成进度；
+        也会注明插件重启中断或任务失败原因。
         """
         yield event.plain_result(
             self._jobs.render(str(event.unified_msg_origin))
@@ -5221,11 +5204,7 @@ class Dota2Plugin(Star):
         )
 
     async def _nlu_async_parse(self, umo: str, match_id: int) -> None:
-        """后台任务：检查解析状态并按需提交申请（``request_match_parse`` 的落地）。
-
-        与 ``/d2 催解析`` 完全同口径，只是把「回给用户的话」从 yield 改成
-        ``_send_to_session`` —— 工具路径的调用方早就把话说完返回了。
-        """
+        """可选操作：用户明确要求时，向 OpenDota 提交远端解析申请。"""
         try:
             match = await self.api.get_match(match_id)
         except Exception as e:  # noqa: BLE001 - 后台任务绝不能把异常抛给事件循环
@@ -5236,14 +5215,21 @@ class Dota2Plugin(Star):
             await self._send_to_session(
                 umo,
                 f"❌ 找不到比赛 {match_id}，或它还没被数据源收录。\n"
-                "未被收录时提交解析申请没有意义，一般等几分钟到几十分钟会自动收录。",
+                "未收录时无法提交 OpenDota 解析申请；可以稍后再查。",
+            )
+            return
+        if self._attach_dem_econ(match, match_id):
+            await self._send_to_session(
+                umo,
+                f"✅ 比赛 {match_id} 已有本地 DEM 解析数据，包含 econ.csv；无需等待 OpenDota。\n"
+                f"想看复盘：说「复盘这一局」或 `/d2 单场 {match_id}`。",
             )
             return
         state = dota_parse.parse_state(match)
         if state.parsed:
             await self._send_to_session(
                 umo,
-                f"✅ 比赛 {match_id} 已经解析完成（{state.describe()}），无需催解析。\n"
+                f"✅ 比赛 {match_id} 已由 OpenDota 解析完成（{state.describe()}），无需重复申请。\n"
                 f"想看复盘：说「复盘这一局」或 `/d2 单场 {match_id}`。",
             )
             return
@@ -5341,10 +5327,12 @@ class Dota2Plugin(Star):
             # 在语义上不是一回事。差异是刻意的，见 _auto_focus_binding 的 docstring。
             self._auto_focus_binding(match, focus_ids, focus_names, binding)
 
+        dem_ready = self._attach_dem_econ(match, match_id)
         state = dota_parse.parse_state(match)
 
-        # ---------- 未解析：交给既有的「催解析 + 等 + 出报告」流水线 ----------
-        if not state.parsed and self.cfg("parse_wait_enabled", True):
+        # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
+        # 保留外部已解析场次和已有 econ.csv 缓存直接报告路径。
+        if not dem_ready and not state.parsed and self.cfg("parse_wait_enabled", True):
             spawn = self._spawn_parse_task(
                 umo=umo,
                 uid=uid,
@@ -5359,21 +5347,12 @@ class Dota2Plugin(Star):
                 owner=asyncio.current_task(),
             )
             if spawn in ("started", "inline"):
-                options = self._parse_wait_options()
-                minutes = max(1, round(int(options["timeout"]) / 60))
-                fallback_hint = (
-                    "仍未解析就自动改用现有数据出一份基础数据版的报告"
-                    if self.cfg("parse_fallback_unparsed", True)
-                    else "等不到会通知你"
-                )
                 await self._send_to_session(
                     umo,
-                    f"⏳ 比赛 {match_id} 数据完整度：{state.describe()}\n"
-                    f"AI 复盘依赖逐分钟经济、团战与出装数据，"
-                    f"{'已提交催解析并' if self.cfg('parse_submit_request', True) else ''}"
-                    f"开始等待（最多 {minutes} 分钟，{fallback_hint}）。\n"
-                    "报告出来后会自动发到本会话，可以先忙别的。\n"
-                    "想确认它还在跑：`/d2 进度`。",
+                    f"🔍 比赛 {match_id} 还没有本地 DEM 经济缓存。\n"
+                    "已开始后台获取录像并运行内置 dota-tracks；不依赖 OpenDota 的异步解析状态。\n"
+                    "成功后会自动生成报告；如录像不可获取或本地解析失败，会说明具体原因。\n"
+                    "可用 `/d2 进度` 查看录像获取、本地解析和报告生成阶段。",
                 )
                 if spawn == "inline":
                     # 本任务就是那个等待任务：原地等，等完直接出报告并推送。
@@ -5392,8 +5371,7 @@ class Dota2Plugin(Star):
                 # 再发一份完整版，同一场比赛两条推送。
                 await self._send_to_session(
                     umo,
-                    f"ℹ️ 比赛 {match_id} 已经在等待解析了，完成后会直接发到本会话，"
-                    "这次不重复排。",
+                    f"ℹ️ 比赛 {match_id} 的本地 DEM 解析任务已在运行，完成后会直接发到本会话；这次不重复排。",
                 )
                 return
             reason = (
@@ -5403,11 +5381,10 @@ class Dota2Plugin(Star):
             )
             await self._send_to_session(
                 umo,
-                f"⚠️ {reason}，"
-                f"已改用基础数据（{state.describe()}）生成复盘。",
+                f"⚠️ {reason}。本地 DEM 解析尚未开始，本次只使用已有缓存与比赛基本数据；不会将其称为完整录像复盘。",
             )
 
-        # ---------- 已解析 / 不等解析 / 排队失败：直接出报告 ----------
+        # ---------- 本地 DEM 已命中、skip 或等待排队失败：直接出当前可用数据报告 ----------
         await self._nlu_deliver_match_report(
             umo, match_id, match, heroes, items, focus_ids, focus_names
         )
@@ -7248,8 +7225,9 @@ class Dota2Plugin(Star):
     ) -> dict:
         """下载录像并只导出胜率。**不跑完整解析**，所以六秒多就回来。"""
         status = self._replay_runtime()
-        if not status.ok:
-            raise dota_replay_parse.ReplayError("录像解析环境未就绪")
+        java = status.java or dota_replay._resolve_java(engine, str(self.cfg("replay_java_path", "") or ""))
+        if not status.ok or not java or not Path(engine, "classes", "WinCurve.class").is_file():
+            raise dota_replay_parse.ReplayError("未安装可选胜率导出器")
 
         url = await self._match_replay_url(match, match_id)
         if not url:
@@ -7265,7 +7243,7 @@ class Dota2Plugin(Star):
                 await dota_replay_parse.download_replay(url, packed)
                 dota_replay_parse.unpack_replay(packed, demo)
             return await dota_replay_parse.export_win_curve(
-                status.java, engine, demo
+                java, engine, demo
             )
         finally:
             # 38 MB 的 demo 绝不留：云端磁盘只有那么点，每场攒一份很快就满。
@@ -7458,11 +7436,10 @@ class Dota2Plugin(Star):
     @d2.command(MATCH_COMMAND, alias=set(MATCH_COMMAND_ALIASES))
     @take_over_event
     async def d2_match(self, event: AstrMessageEvent, args: GreedyStr):
-        """AI 深度复盘单场比赛：/d2 单场 <比赛ID> [焦点玩家]
+        """AI 深度复盘单场比赛：/d2 单场 <比赛ID> [焦点玩家] [skip]
 
-        未指定 skip 时，若该局尚未解析完成，会自动催解析并每分钟检查一次，
-        最多等 10 分钟。等满仍未解析时**不会只回一句放弃**：只要手上还有这
-        场比赛的基础数据，就自动降级出一份「未解析版」复盘。
+        未指定 skip 时，在后台获取 replay 并优先用内置 dota-tracks 做本地 DEM 解析；
+        不依赖 OpenDota 已完成解析。skip 只消费已有本地缓存和比赛基本数据。
         """
         args = self._args_with_quote(event, args, mode="match")
         tokens = [token for token in re.split(r"\s+", str(args).strip()) if token]
@@ -7479,12 +7456,12 @@ class Dota2Plugin(Star):
 
         match_id = int(tokens[0])
         rest_tokens = tokens[1:]
-        # `/d2 单场 <id> skip`：跳过「等解析」，直接用现有数据出报告
+        # `/d2 单场 <id> skip`：不启动后台 DEM 下载/解析，只使用已有缓存和比赛数据。
         skip_wait = any(t.lower() in PARSE_SKIP_WORDS for t in rest_tokens)
         rest = " ".join(t for t in rest_tokens if t.lower() not in PARSE_SKIP_WORDS)
 
         yield event.plain_result(
-            f"⏳ 正在拉取比赛 {match_id} 的详细数据并生成复盘，请稍候…"
+            f"⏳ 正在检查比赛 {match_id} 并准备本地 DEM 解析；成功获取录像后会自动生成复盘…"
         )
 
         try:
@@ -7500,9 +7477,8 @@ class Dota2Plugin(Star):
                 f"{match_id} 的解析` 试一次。"
                     )
                 return
-            # 胜率任务在这里就踢起来，**不等它**：下面拉常量、解析焦点、
-            # 等 OpenDota 出数据要花几十秒到几分钟，足够把录像下回来
-            # 并把胜率导出来（实测下载约 1 秒 + 导出 6.5 秒）。
+            # 胜率任务尽早预取；本地 DEM 是否可用由后面的 econ 缓存和录像解析决定，
+            # 不把 OpenDota parsed 状态当作本地 DEM 完整度。
             self._prefetch_win_curve(match)
             heroes = await self._heroes()
             items = await self._items()
@@ -7555,32 +7531,24 @@ class Dota2Plugin(Star):
             binding, _ = self._effective_binding(event)
             self._auto_focus_binding(match, focus_ids, focus_names, binding)
 
+        # A valid local DEM econ cache is the parsed-data check for this path;
+        # attach it before deciding whether to start the background parser.
+        dem_ready = self._attach_dem_econ(match, match_id)
         parse_state = dota_parse.parse_state(match)
-        parsed = parse_state.parsed
 
-        # ---------- 未解析：催解析 + 等待，改由后台任务完成复盘 ----------
-        if not parsed and not skip_wait and self.cfg("parse_wait_enabled", True):
-            options = self._parse_wait_options()
-            minutes = max(1, round(int(options["timeout"]) / 60))
-            seconds = int(options["check_interval"])
+        # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
+        if not dem_ready and not parse_state.parsed and not skip_wait and self.cfg("parse_wait_enabled", True):
             spawn = self._start_parse_task(
                 event, match_id, focus_ids, focus_names, fresh=False
             )
             if spawn == "started":
-                fallback_hint = (
-                    "仍未解析就自动改用现有数据出一份基础数据版的报告"
-                    if self.cfg("parse_fallback_unparsed", True)
-                    else "等不到会通知你"
-                )
                 yield event.plain_result(
-                    f"🔍 比赛 {match_id} 数据完整度：{parse_state.describe()}\n"
-                    f"AI 复盘依赖逐分钟经济、团战与出装数据，"
-                    f"{'已提交催解析并' if self.cfg('parse_submit_request', True) else ''}"
-                    f"开始等待：每 {_fmt_clock(seconds)} 检查一次，"
-                    f"最多等 {minutes} 分钟，{fallback_hint}。\n"
-                    f"报告出来后会自动发到本会话，你可以先去忙别的。\n"
-                    f"想确认它还在跑：`/d2 进度`。\n"
-                    f"（不想等待：`/d2 单场 {match_id} skip` 直接用基础数据出报告）"
+                    f"🔍 比赛 {match_id} 当前数据完整度：{parse_state.describe()}\n"
+                    f"开始获取录像并运行本地 dota-tracks，生成战斗、血量、装备、视野和 econ.csv；"
+                    "若本地录像不可获取，将说明原因并使用可用的比赛数据生成报告。\n"
+                    f"解析完成后会自动载入DEM经济快照并生成报告，发到本会话。\n"
+                    f"想确认进展：`/d2 进度`。\n"
+                    f"（不想等待：`/d2 单场 {match_id} skip` 仅使用当前已有数据）"
                 )
                 return
             if spawn == "duplicate":
@@ -7590,22 +7558,21 @@ class Dota2Plugin(Star):
                 # （这条未解析版 + 等待任务完成后的完整版）。
                 # 这里直接返回：什么都不用做，等第一份报告就好。
                 yield event.plain_result(
-                    f"ℹ️ 比赛 {match_id} 已经在等待解析了"
+                    f"ℹ️ 比赛 {match_id} 的本地 DEM 解析已在运行"
                     "（刚才那次请求仍在进行），完成后会自动发到本会话，"
                     "不用重复提交。\n"
-                    f"想立刻看基础数据版：`/d2 单场 {match_id} skip`。"
+                    f"想立刻基于已有数据生成报告：`/d2 单场 {match_id} skip`。"
                 )
                 return
-            # saturated / error：确实排不进去了，如实说明并降级出基础数据版
+            # saturated / error：确实排不进本地解析任务，说明后用现有数据出报告。
             reason = (
                 "当前等待解析的任务过多，无法排队。"
                 if spawn == "saturated"
-                else "当前环境无法排入后台等待任务。"
+                else "当前环境无法排入本地 DEM 解析任务。"
             )
             yield event.plain_result(
-                f"⚠️ {reason}"
-                f"已改用基础数据（{parse_state.describe()}）生成复盘。\n"
-                f"稍后可用 `/d2 单场 {match_id}` 重新尝试等待解析。"
+                f"⚠️ {reason}本地 DEM 尚未解析，本次仅使用已有比赛数据（{parse_state.describe()}）生成报告。\n"
+                f"稍后可用 `/d2 单场 {match_id}` 重试本地录像解析。"
             )
 
         # 附上焦点玩家近期的整体状态，让复盘更有上下文。

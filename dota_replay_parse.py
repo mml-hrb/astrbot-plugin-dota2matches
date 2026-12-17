@@ -741,6 +741,14 @@ def read_econ(path: str) -> list[dict]:
     return _read(path)
 
 
+def attach_econ(match: dict, rows: list[dict]) -> bool:
+    if __package__:
+        from . import dota_econ
+    else:
+        import dota_econ
+    return dota_econ.attach_econ(match, rows)
+
+
 def aggregate_econ(rows: list[dict]) -> dict:
     """Aggregate econ snapshots into player facts and curves."""
     try:
