@@ -241,9 +241,10 @@ def _death_events(match: dict) -> tuple[list[dict], list[dict], dict[int, int], 
     events: list[dict] = []
     for index, player in enumerate(ordered):
         hero_id = _as_int(player.get("hero_id"))
-        # 阵营直接用玩家自己的标记，不用「列表索引 < 5」——
-        # 索引只在十人齐全时才对得上，缺人（测试 fixture、数据残缺）就会判错。
+        # 阵营优先用数据源字段，缺失时才从 OpenDota slot 推导。
         is_radiant = player.get("is_radiant", player.get("isRadiant"))
+        if is_radiant is None:
+            is_radiant = int(player.get("player_slot") or 0) < 5
         for event in _events(player, "stats", "deathEvents"):
             when = _as_int(event.get("time"))
             if when is None:
@@ -395,6 +396,118 @@ def build_teamfights(match: dict, hero_npc: dict[int, str] | None = None) -> lis
                 "_events": details,
             }
         )
+    return fights
+
+
+def _canon_hero(value: Any) -> str:
+    """Canonicalize combat-log entity names to the hero NPC identifier."""
+    raw = str(value or "").strip()
+    for prefix in ("npc_dota_hero_", "CDOTA_Unit_Hero_", "npc_dota_hero"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    return "npc_dota_hero_" + "".join(ch for ch in raw.lower() if ch.isalnum())
+
+
+def build_teamfights_from_combat(
+    match: dict, combat: list[dict], hero_npc: dict[int, str] | None = None,
+    *, combatlog_to_match: float | None = None
+) -> list[dict]:
+    """Cluster local DEM death events into the shared ``teamfights`` shape.
+
+    Convert combat-log timestamps with ``combatlog_to_match``; when calibration
+    is unavailable the fight retains raw event time and is marked approximate.
+    """
+    players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
+    ordered = sorted(players, key=lambda p: int(p.get("player_slot") or 0))
+    if len(ordered) != 10 or len(hero_npc or {}) < 10:
+        return []
+    slot_of_npc: dict[str, int] = {}
+    if not hero_npc or any(_as_int(p.get("hero_id")) not in hero_npc for p in ordered):
+        return []
+    for index, player in enumerate(ordered):
+        npc = (hero_npc or {}).get(_as_int(player.get("hero_id")) or -1)
+        if npc:
+            slot_of_npc[_canon_hero(npc)] = index
+
+    events = []
+    for record in combat:
+        if record.get("type") != "DOTA_COMBATLOG_DEATH":
+            continue
+        victim = _canon_hero(record.get("tgt"))
+        if victim not in slot_of_npc:
+            continue
+        slot = slot_of_npc[victim]
+        player = ordered[slot]
+        killer = _canon_hero(record.get("atk"))
+        killer_slot = slot_of_npc.get(killer)
+        try:
+            raw_time = float(record.get("t") or 0)
+            fight_time = int(round(
+                raw_time - combatlog_to_match
+                if combatlog_to_match is not None else raw_time
+            ))
+        except (TypeError, ValueError):
+            continue
+        events.append({
+            "time": fight_time,
+            "slot": slot,
+            "is_radiant": int(player.get("player_slot") or 0) < 5,
+            "victim_hero": _as_int(player.get("hero_id")),
+            "killer_hero": _as_int(ordered[killer_slot].get("hero_id")) if killer_slot is not None else None,
+            "x": _as_float(record.get("x")),
+            "y": _as_float(record.get("y")),
+            "gold_lost": 0,
+            "xp_fed": 0,
+            "time_dead": None,
+            "is_die_back": False,
+            "is_burst": False,
+            "is_engaged": False,
+            "is_tp_attempt": False,
+            "is_ward_walk": False,
+        })
+    events.sort(key=lambda item: item["time"])
+    if not events:
+        return []
+
+    npc_by_id = {int(hero_id): _canon_hero(npc) for hero_id, npc in (hero_npc or {}).items()}
+    fights: list[dict] = []
+    for cluster in _cluster_deaths(events):
+        if not _is_teamfight(cluster):
+            continue
+        rows = [{} for _ in ordered]
+        details = []
+        for event in cluster:
+            row = rows[event["slot"]]
+            row["deaths"] = int(row.get("deaths") or 0) + 1
+            if event["killer_hero"] is not None:
+                killer_slot = next((i for i, p in enumerate(ordered)
+                                    if p.get("hero_id") == event["killer_hero"]), None)
+                victim_npc = npc_by_id.get(int(event["victim_hero"] or -1))
+                if killer_slot is not None and victim_npc:
+                    killed = rows[killer_slot].setdefault("killed", {})
+                    killed[victim_npc] = int(killed.get(victim_npc) or 0) + 1
+            details.append({
+                "time": event["time"],
+                "victim_hero": event["victim_hero"],
+                "killer_hero": event["killer_hero"],
+                "is_die_back": False,
+                "is_burst": False,
+                "is_engaged": False,
+                "is_tp_attempt": False,
+                "is_ward_walk": False,
+                "time_dead": None,
+            })
+        fights.append({
+            "start": cluster[0]["time"],
+            "end": cluster[-1]["time"],
+            "deaths": len(cluster),
+            "players": rows,
+            "_clustered": True,
+            "_events": details,
+            "_source": "local_dem_combat.jsonl",
+            "_time_approximate": combatlog_to_match is None,
+        })
     return fights
 
 

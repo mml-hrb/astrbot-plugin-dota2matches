@@ -4511,7 +4511,7 @@ y 轴翻转 = (24576 - worldY) × 0.3125
 
 ## 版本发布（打 tag 与推送）
 
-### 2026-12-17 v2.11.14–v2.11.15 本次发布复盘（补记）
+### 2026-12-17 v2.11.14–v2.11.16 本次发布复盘（补记）
 
 本次先用独立 worktree 基于远端 `origin/main` 合入并测试，再推送到 Gitee `main`，由仓库镜像同步到 GitHub；发布到 ECS 时通过阿里云 Workbench 上传源码包。容器更新采用**插件目录外独立 staging + 预备份 + 原子换目录 + 重启容器**，不要把 `deploy-backups/` 或 staging 放进 `plugins/astrbot_plugin_dota2/`，否则替换目录时会将备份一并移动。
 

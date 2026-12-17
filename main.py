@@ -66,6 +66,7 @@ try:  # 插件目录被作为包加载时的相对导入
         dota_schedule,
         dota_share,
         dota_steam,
+        dota_stratz_events,
         dota_tools,
         dota_zh,
     )
@@ -142,6 +143,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     import dota_schedule  # type: ignore[no-redef]
     import dota_share  # type: ignore[no-redef]
     import dota_steam  # type: ignore[no-redef]  # noqa: F401
+    import dota_stratz_events  # type: ignore[no-redef]
     import dota_tools  # type: ignore[no-redef]
     import dota_zh  # type: ignore[no-redef]
     from dota_analyzer import (  # type: ignore[no-redef]
@@ -1713,14 +1715,17 @@ class Dota2Plugin(Star):
             match = await self.api.get_match(match_id)
             if match and match.get("players") and await self._ensure_local_replay(match, match_id):
                 self._jobs.stage("正在核对双方阵容和本地经济快照")
-                if not self._attach_dem_econ(match, match_id):
-                    logger.warning(f"[dota2] 比赛 {match_id} 本地快照不完整，使用备用数据源")
+            if not self._attach_dem_econ(match, match_id):
+                logger.warning(f"[dota2] 比赛 {match_id} 本地快照不完整，使用备用数据源")
+            else:
+                heroes = await self._heroes()
+                self._attach_dem_teamfights(match, match_id, heroes)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[dota2] 本地录像不可用，切换备用解析：{exc}")
             match = None
         # DEM econ 本身不包含 OpenDota/STRATZ 的 teamfights；经济快照成功
         # 不能成为结束条件，否则报告会有经济曲线却没有团战候选清单。
-        if match and match.get("_dem_econ") and match.get("teamfights"):
+        if match and match.get("_dem_econ"):
             return await self._analyze_match_data(
                 umo=umo, match_id=match_id, match=match,
                 focus_ids=focus_ids, focus_names=focus_names,
@@ -2010,6 +2015,60 @@ class Dota2Plugin(Star):
         except (OSError, ValueError, TypeError, KeyError) as exc:
             logger.warning(f"[dota2] 比赛 {match_id} 经济快照不可用：{exc}")
             return False
+
+    def _attach_dem_teamfights(
+        self, match: dict, match_id: int, heroes: dict[int, dict] | None = None
+    ) -> int:
+        """Fill missing match.teamfights from local combat.jsonl death events."""
+        if match.get("teamfights"):
+            return len(match["teamfights"])
+        workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
+        combat_path = os.path.join(workdir, "combat.jsonl")
+        if not os.path.isfile(combat_path):
+            return 0
+        try:
+            combat = dota_replay_parse._read_combat(combat_path)
+            if not combat:
+                return 0
+            offsets = dota_replay_parse.calibrate(
+                combat, dota_replay_parse._read_hp(os.path.join(workdir, "hp.csv")), match
+            )
+            c2m_value = offsets.get("combatlog_to_match")
+            if c2m_value is None and not match.get("objectives"):
+                logger.info(
+                    f"[dota2] 比赛 {match_id} 本地团战缺少比赛时钟锚点；"
+                    "不生成未经校准的团战时间列表"
+                )
+                return 0
+            hero_npc = {}
+            for player in match.get("players") or []:
+                try:
+                    hero_id = int(player.get("hero_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                info = (heroes or {}).get(hero_id)
+                npc = (info or {}).get("name") if isinstance(info, dict) else None
+                if npc:
+                    hero_npc[hero_id] = str(npc)
+            fights = dota_stratz_events.build_teamfights_from_combat(
+                match, combat, hero_npc,
+                combatlog_to_match=(
+                    float(c2m_value) if c2m_value is not None else None
+                ),
+            )
+            if fights:
+                match["teamfights"] = fights
+                match["_dem_teamfights"] = {
+                    "count": len(fights), "source": "combat.jsonl",
+                    "time_approximate": offsets.get("combatlog_to_match") is None,
+                }
+                logger.info(
+                    f"[dota2] 比赛 {match_id} 由本地 combat.jsonl 聚出 {len(fights)} 段团战"
+                )
+            return len(fights)
+        except Exception as exc:  # noqa: BLE001 - 本地团战增强不能影响整份报告
+            logger.warning(f"[dota2] 比赛 {match_id} 本地团战聚类失败：{exc}")
+            return 0
 
     async def _generate_report_for_umo(self, umo: str, prompt: str) -> str | None:
         """在指定会话下调用大模型生成报告（供后台任务使用）。"""
@@ -2325,7 +2384,9 @@ class Dota2Plugin(Star):
         # 没点名就沿用它。第一步可能是**手动指定**的（「以祈求者为主视角」），
         # 那个人和「本会话绑定」没有必然关系，所以只能照实际用的记下来。
         self._remember_report_focus(umo, match_id, focus_ids, focus_names)
-        self._attach_dem_econ(match, match_id)
+        dem_ready = self._attach_dem_econ(match, match_id)
+        if dem_ready and not match.get("teamfights"):
+            self._attach_dem_teamfights(match, match_id, heroes)
         _, parsed_note = parsed_state(match)
         self._jobs.stage(f"整理复盘数据：{parsed_note}")
         logger.info(f"[dota2] 比赛 {match_id} 报告数据完整度：{parsed_note}")
@@ -5328,6 +5389,8 @@ class Dota2Plugin(Star):
             self._auto_focus_binding(match, focus_ids, focus_names, binding)
 
         dem_ready = self._attach_dem_econ(match, match_id)
+        if dem_ready and not match.get("teamfights"):
+            self._attach_dem_teamfights(match, match_id, heroes)
         state = dota_parse.parse_state(match)
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
@@ -7534,6 +7597,8 @@ class Dota2Plugin(Star):
         # A valid local DEM econ cache is the parsed-data check for this path;
         # attach it before deciding whether to start the background parser.
         dem_ready = self._attach_dem_econ(match, match_id)
+        if dem_ready and not match.get("teamfights"):
+            self._attach_dem_teamfights(match, match_id, heroes)
         parse_state = dota_parse.parse_state(match)
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------

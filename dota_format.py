@@ -1572,8 +1572,9 @@ def summarize_teamfights(
                     bits.append("交了买活")
                 focus_notes.append("　".join(bits))
 
+        time_note = "（时间轴未经校准）" if fight.get("_time_approximate") else ""
         rows.append(
-            f"#{index} {start}-{end} 阵亡 {deaths} 人"
+            f"#{index} {start}-{end}{time_note} 阵亡 {deaths} 人"
             f"（天辉 {radiant_deaths} / 夜魇 {dire_deaths}）· "
             + (
                 "由逐次击杀/死亡事件聚类"

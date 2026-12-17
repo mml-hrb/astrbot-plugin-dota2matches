@@ -1,7 +1,8 @@
 import unittest
 
 import dota_econ
-from dota_format import build_match_data_text, parsed_state
+import dota_stratz_events
+from dota_format import build_match_data_text, parsed_state, summarize_teamfights
 from dota_jobs import JobRegistry
 
 
@@ -58,3 +59,30 @@ class DemReportStateTests(unittest.TestCase):
         self.assertIn('正在本地解析 DEM', jobs.render('demo'))
         jobs.finish(note='本地 DEM 经济曲线已载入')
         self.assertIn('本地 DEM', jobs.render('demo'))
+
+    def test_local_combat_deaths_build_and_render_teamfight(self):
+        match = {
+            'duration': 900,
+            'players': [
+                {'player_slot': i if i < 5 else 123 + i, 'hero_id': i + 1,
+                 'account_id': i + 1, 'is_radiant': i < 5}
+                for i in range(10)
+            ],
+        }
+        npc = {i + 1: f'npc_dota_hero_test{i}' for i in range(10)}
+        combat = [
+            {'type': 'DOTA_COMBATLOG_DEATH', 't': t, 'tgt': npc[victim],
+             'atk': npc[killer], 'x': 100, 'y': 100}
+            for t, victim, killer in ((600, 5, 1), (604, 6, 2), (608, 7, 3))
+        ]
+        fights = dota_stratz_events.build_teamfights_from_combat(
+            match, combat, npc, combatlog_to_match=500
+        )
+        self.assertEqual(len(fights), 1)
+        self.assertEqual(fights[0]['start'], 100)
+        self.assertEqual(fights[0]['end'], 108)
+        self.assertEqual(fights[0]['_source'], 'local_dem_combat.jsonl')
+        self.assertFalse(fights[0]['_time_approximate'])
+        lines = summarize_teamfights(fights, heroes={}, players=match['players'])
+        self.assertTrue(lines)
+        self.assertIn('阵亡 3 人', lines[0])
