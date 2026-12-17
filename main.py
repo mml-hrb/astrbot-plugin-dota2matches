@@ -1650,10 +1650,8 @@ class Dota2Plugin(Star):
         workdir = os.path.join(engine, "replays", str(match_id))
         os.makedirs(workdir, exist_ok=True)
         required = ("combat.jsonl", "hp.csv", "items.csv", "econ.csv")
-        cache_version = Path(workdir, "cache_version")
-        if (cache_version.is_file() and cache_version.read_text(encoding="utf-8").strip() == "4"
-                and all(os.path.isfile(os.path.join(workdir, name))
-                        and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required)):
+        if all(os.path.isfile(os.path.join(workdir, name))
+               and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required):
             logger.info(f"[dota2] 比赛 {match_id} 命中本地 DEM 缓存（econ.csv等产物齐全）")
             return True
         self._jobs.stage("正在获取比赛录像地址")
@@ -1720,7 +1718,9 @@ class Dota2Plugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[dota2] 本地录像不可用，切换备用解析：{exc}")
             match = None
-        if match and match.get("_dem_econ"):
+        # DEM econ 本身不包含 OpenDota/STRATZ 的 teamfights；经济快照成功
+        # 不能成为结束条件，否则报告会有经济曲线却没有团战候选清单。
+        if match and match.get("_dem_econ") and match.get("teamfights"):
             return await self._analyze_match_data(
                 umo=umo, match_id=match_id, match=match,
                 focus_ids=focus_ids, focus_names=focus_names,
@@ -2004,7 +2004,7 @@ class Dota2Plugin(Star):
             return True
         try:
             rows = dota_replay_parse.read_econ(
-                os.path.join(workdir, "econ.csv"), duration=match.get("duration"),
+                os.path.join(workdir, "econ.csv"),
             )
             return dota_replay_parse.attach_econ(match, rows)
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -5332,7 +5332,7 @@ class Dota2Plugin(Star):
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
         # 保留外部已解析场次和已有 econ.csv 缓存直接报告路径。
-        if not dem_ready and not state.parsed and self.cfg("parse_wait_enabled", True):
+        if (not dem_ready or not match.get("teamfights")) and not state.parsed and self.cfg("parse_wait_enabled", True):
             spawn = self._spawn_parse_task(
                 umo=umo,
                 uid=uid,
@@ -7537,7 +7537,7 @@ class Dota2Plugin(Star):
         parse_state = dota_parse.parse_state(match)
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
-        if not dem_ready and not parse_state.parsed and not skip_wait and self.cfg("parse_wait_enabled", True):
+        if (not dem_ready or not match.get("teamfights")) and not parse_state.parsed and not skip_wait and self.cfg("parse_wait_enabled", True):
             spawn = self._start_parse_task(
                 event, match_id, focus_ids, focus_names, fresh=False
             )

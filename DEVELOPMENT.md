@@ -4511,6 +4511,14 @@ y 轴翻转 = (24576 - worldY) × 0.3125
 
 ## 版本发布（打 tag 与推送）
 
+### 2026-12-17 v2.11.14–v2.11.15 本次发布复盘（补记）
+
+本次先用独立 worktree 基于远端 `origin/main` 合入并测试，再推送到 Gitee `main`，由仓库镜像同步到 GitHub；发布到 ECS 时通过阿里云 Workbench 上传源码包。容器更新采用**插件目录外独立 staging + 预备份 + 原子换目录 + 重启容器**，不要把 `deploy-backups/` 或 staging 放进 `plugins/astrbot_plugin_dota2/`，否则替换目录时会将备份一并移动。
+
+远端 ECS 的源码包需从 `git ls-files` 构造，不能包含真实 `econ.csv`、比赛产物或临时检查脚本。部署后核验 `metadata.yaml` 版本、`docker inspect` 启动时间、日志中 AstrBot 对该插件的 `v2.11.14` 加载行、插件启动回执，并在容器内对关键模块跑 `python -m py_compile` 及回归测试。显式转发带 shell/引号的命令时优先使用无嵌套引号的独立命令，避免 Workbench CLI、Windows PowerShell、宿主 shell 与容器 shell 多层解析改变内容。
+
+本次还确认：本地 DEM `game_t` 与真实比赛时钟存在未校准偏移，且 STRATZ 阵营内排序不能作为 DEM PID 的身份依据。未经独立时间轴与玩家身份校验，不应把该 econ 曲线合成“已解析”数据；应 fail-closed，并保留可用外源字段。缓存目录缺少 `cache_version` 时也不能直接认定是版本 4 的有效解析缓存。
+
 **约定：每次推送都带一个 tag，tag 名原样取 `metadata.yaml` 里 `version` 的值**
 （含 `v` 前缀，例如 `v2.3.1`）。版本号只在这一个地方出现，代码与文档里都没有
 硬编码，所以它也是打 tag 时唯一的事实来源 —— 改行为就改它，不要另起一套。
