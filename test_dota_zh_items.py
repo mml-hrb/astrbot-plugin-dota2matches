@@ -1,4 +1,6 @@
+import asyncio
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -52,6 +54,59 @@ class ItemNameMappingTests(unittest.TestCase):
         item_pairs = next(value for key, value in pairs if key == "items")
         keys = [key for key, _ in item_pairs]
         self.assertEqual(len(keys), len(set(keys)))
+
+
+class HeroNameLearnTests(unittest.TestCase):
+    """新英雄的缺词补译：待译键必须是英文名，不能是数字 ID。
+
+    2026-12-16 线上事故：静态表还没有 150 号英雄时，把 ID "150" 当词交给模型，
+    模型照字面译成「一百五十」并写进缓存，监听简报里新英雄就一直叫这个名字。
+    """
+
+    def test_new_hero_learn_key_is_english_name_not_id(self):
+        zh = dota_zh.ZhNames(None)
+        raw = {999: {"name": "npc_dota_hero_newhero", "localized_name": "Newhero"}}
+        out = dota_zh.localize_heroes(raw, zh)
+        # 静态表与缓存都没有时保持数据源给的英文名，不写垃圾译名
+        self.assertEqual(out[999]["localized_name"], "Newhero")
+        self.assertEqual(zh.pending().get("hero"), ["newhero"])
+
+        seen: dict[str, list[str]] = {}
+
+        async def fake(kind: str, keys: list[str]) -> dict[str, str]:
+            seen[kind] = list(keys)
+            return {key: "新英雄" for key in keys}
+
+        self.assertTrue(asyncio.run(zh.fill_missing(fake)))
+        self.assertEqual(seen["hero"], ["newhero"])
+        again = dota_zh.localize_heroes(raw, zh)
+        self.assertEqual(again[999]["localized_name"], "新英雄")
+        self.assertIsNone(zh.pending().get("hero"))
+
+    def test_legacy_numeric_hero_cache_is_ignored(self):
+        zh = dota_zh.ZhNames(None)
+        zh._cache["hero"]["999"] = "一百五十"  # 历史脏缓存：按 ID 翻出来的
+        self.assertIsNone(zh.hero(999, "Newhero"))
+        self.assertEqual(zh.pending().get("hero"), ["newhero"])
+        # 静态表（人工校对）依旧优先
+        self.assertEqual(zh.hero(150), "贝格至友")
+
+    def test_learned_hero_name_persists_by_english_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zh_names.json"
+            zh = dota_zh.ZhNames(path)
+            self.assertIsNone(zh.hero(999, "Newhero"))
+
+            async def fake(kind: str, keys: list[str]) -> dict[str, str]:
+                return {key: "新英雄" for key in keys}
+
+            self.assertTrue(asyncio.run(zh.fill_missing(fake)))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["hero"].get("newhero"), "新英雄")
+            self.assertNotIn("999", data["hero"])
+
+            reloaded = dota_zh.ZhNames(path).load()
+            self.assertEqual(reloaded.hero(999, "Newhero"), "新英雄")
 
 
 if __name__ == "__main__":

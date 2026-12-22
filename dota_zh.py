@@ -172,8 +172,38 @@ class ZhNames:
             self._miss[kind].add(norm)
         return None
 
-    def hero(self, hero_id: Any) -> str | None:
-        return self.get(KIND_HERO, hero_id)
+    def hero(self, hero_id: Any, english_name: Any = None) -> str | None:
+        """英雄 ID → 中文名，缺词补译时以英文名为待译键。
+
+        新英雄（静态表与缓存里都没有）的补译键**必须是英文名**（数据源给的
+        ``localized_name``，如 ``Bex``），不能把数字 ID 直接交给模型：2026-12-16
+        线上就这么翻的 —— 待译键是 ``"150"``，模型照字面译成「一百五十」，写进
+        ``zh_names.json`` 缓存，之后监听简报里新英雄就一直叫「一百五十」。
+
+        所以缓存里**纯数字键的英雄条目一律不采信**（那是早期按 ID 翻出来的
+        垃圾，不是名字）；静态表（人工校对）仍排在最前。英文名命中的缓存条目
+        才是补译学到的有效结果。
+        """
+        if not self.enabled:
+            return None
+        norm = _norm(hero_id)
+        if not norm:
+            return None
+        name = _static_table().get(KIND_HERO, {}).get(norm)
+        if name:
+            return name
+        if not norm.isdigit():
+            name = self._cache[KIND_HERO].get(norm)
+            if name:
+                return name
+        eng = _norm(english_name)
+        if eng:
+            name = self._cache[KIND_HERO].get(eng)
+            if name:
+                return name
+            if self.learn:
+                self._miss[KIND_HERO].add(eng)
+        return None
 
     def item(self, key: Any) -> str | None:
         return self.get(KIND_ITEM, key)
@@ -276,7 +306,12 @@ def localize_heroes(
     out: dict[int, dict] = {}
     for hero_id, info in heroes.items():
         info = dict(info) if isinstance(info, dict) else {}
-        name = zh.hero(hero_id)
+        # 缺词补译要拿英文名去问（见 ZhNames.hero）：数据源给的是 localized_name，
+        # 没有就退 short_name / 内部名（去掉 npc_dota_hero_ 前缀，模型更好认）。
+        english = info.get("localized_name") or info.get("short_name") or info.get("name")
+        if isinstance(english, str) and english.startswith("npc_dota_hero_"):
+            english = english[len("npc_dota_hero_") :]
+        name = zh.hero(hero_id, english)
         if name:
             info["localized_name"] = name
         out[hero_id] = info

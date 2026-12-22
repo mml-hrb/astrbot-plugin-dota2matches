@@ -139,6 +139,7 @@
           <span><i style="background:var(--stun)"></i>眩晕</span>
           <span><i style="background:var(--sil)"></i>沉默</span>
           <span><i style="background:var(--slow)"></i>减速</span>
+          <span id="visLegend"><b style="display:inline-block;width:9px;height:9px;border-radius:50%;border:1.6px dashed #96bef0;vertical-align:-1px;margin-right:4px"></b>在敌方视野外（雾里）</span>
           <span class="muted">拖拽平移 · 滚轮缩放 · 双击复位</span>
           <span>技能标签色条＝施法阵营 · ○ 范围 / → 直线 / ◇ 单体 · 图形仅作示意</span>
         </div>
@@ -190,6 +191,9 @@
 // 基础
 // =====================================================================
 const D = DATA, M = D.meta, H = D.heroes, F = D.frames;
+// 视野（visibility.csv，按「是否被敌方看见」口径）：1 在敌方视野里 / 0 在雾里 / 2 无记录
+const VIS = (D.vision && D.vision.series) || null;
+const visAt = (h, i) => (VIS && VIS[h]) ? VIS[h][i] : 2;
 const DUR = M.dur;
 const IDX = {};                       // slug -> 英雄下标
 H.forEach((m, i) => { IDX[m.slug] = i; });
@@ -1955,6 +1959,8 @@ function draw() {
     g.fillStyle = meta.t === 0 ? '#46b47c' : '#d1463f';
     g.fill();
 
+    const fog = visAt(it.h, i) === 0;   // 这一帧在敌方视野外
+
     g.save();
     g.beginPath(); g.arc(sx, sy, r, 0, Math.PI * 2); g.clip();
     const im = AV[it.h];
@@ -1968,7 +1974,27 @@ function draw() {
       g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(meta.n.charAt(0), sx, sy);
     }
+    if (fog) { g.fillStyle = 'rgba(10,16,28,.50)'; g.fillRect(sx - r, sy - r, r * 2, r * 2); }
     g.restore();
+
+    // 雾里：虚线冷色环 + 「雾」角标（和实线圈的阵营/控制环区分开）
+    if (fog) {
+      g.save();
+      g.setLineDash([3.5, 2.5]);
+      g.lineWidth = 3.6; g.strokeStyle = 'rgba(6,8,12,.65)';
+      g.beginPath(); g.arc(sx, sy, r + 4.6, 0, Math.PI * 2); g.stroke();
+      g.strokeStyle = 'rgba(150,190,240,.95)';
+      g.beginPath(); g.arc(sx, sy, r + 4.6, 0, Math.PI * 2); g.stroke();
+      g.setLineDash([]);
+      const bx = sx + r * 0.80, byy = sy - r * 0.80;
+      g.beginPath(); g.arc(bx, byy, 7, 0, Math.PI * 2);
+      g.fillStyle = 'rgba(8,12,20,.94)'; g.fill();
+      g.lineWidth = 1.3; g.strokeStyle = 'rgba(150,190,240,.95)'; g.stroke();
+      g.fillStyle = '#cfe2ff'; g.font = '700 8.5px -apple-system,"PingFang SC",sans-serif';
+      g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText('雾', bx, byy + 0.5);
+      g.restore();
+    }
 
     // 血条：紧贴头像下缘，略窄于头像（避免相邻血条首尾相连成一条长线）
     const BW = AP * 0.86, BH = 3.5;

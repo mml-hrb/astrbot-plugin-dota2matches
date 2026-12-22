@@ -448,6 +448,10 @@ CN = {
     "muerta": "琼英碧灵",
     "ringmaster": "守夜牧师",
     "kez": "凯兹",
+    "skeleton_king": "骷髅王",
+    "skeletonking": "骷髅王",
+    "wraith_king": "骷髅王",
+    "bex": "贝格至友",
 }
 
 
@@ -1727,6 +1731,88 @@ def _target_positions(target_indices, combat_t, heroes, series):
     return result
 
 
+# ======================================================================
+# 视野：谁被对面看见了（visibility.csv）
+# ======================================================================
+# 输入是导出器新加的 <match>/visibility.csv：
+#     t,player_id,hero,entity_index,entity_serial,radiant,dire
+# 每行是「这一位是否在观察方视野里」的一次**状态翻转**（不是逐帧采样）。
+# radiant / dire 两列是观察方（天辉 / 夜魇）视角下的 visible / hidden / unknown；
+# 这里按 player_id 判队伍，取**对面**那一列 —— 0–4 天辉只看 dire，5–9 夜魇只看 radiant。
+# 和 dota_replay_parse.read_visibility / visibility_at 同一套口径（那边的注释更细），
+# 刻意不 import 那个模块：它顶层 import httpx，本模块要能在纯标准库环境里跑（测试 / 离线渲染）。
+VIS_MIN_HOLD = 1.5  # 抖动过滤：翻转后至少站稳这么久才算数，见 dota_replay_parse._VIS_MIN_HOLD
+
+
+def _vis_key(name):
+    """hero 名归一：npc_dota_hero_skeleton_king / CDOTA_Unit_Hero_SkeletonKing / skeleton_king → skeletonking。"""
+    s = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+    for pre in ("npcdotahero", "cdotaunithero"):
+        if s.startswith(pre):
+            return s[len(pre):]
+    return s
+
+
+def read_visibility(path):
+    """读 visibility.csv → 按时间升序的 [{t(vis 轴), key, sees}]；unknown 行跳过。"""
+    out = []
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.strip().split(",")
+            if len(parts) < 7 or parts[0] == "t":
+                continue
+            try:
+                when = float(parts[0])
+                pid = int(parts[1])
+            except ValueError:
+                continue
+            state = parts[6] if pid < 5 else parts[5]
+            if state not in ("visible", "hidden"):
+                continue
+            out.append({"t": when, "key": _vis_key(parts[2]), "sees": state == "visible"})
+    out.sort(key=lambda r: r["t"])
+    return out
+
+
+def visibility_at(events, when):
+    """when（vis 轴）那一刻在不在敌方视野里；events 已按该英雄过滤、时间升序。
+
+    返回 True=在敌方视野里 / False=在雾里 / None=此前没有任何记录。
+    刚翻转不足 VIS_MIN_HOLD 的那一条不算数，继续往前找最近一个站得住的状态。
+    """
+    hit = None
+    settled = None
+    for ev in events:
+        if ev["t"] > when:
+            break
+        hit = ev["sees"]
+        if when - ev["t"] >= VIS_MIN_HOLD:
+            settled = ev["sees"]
+    return settled if settled is not None else hit
+
+
+def build_vision(events, heroes, t0, nf, dt, off):
+    """把视野事件流采样到团的帧网格上：series[slug][i] = 1 看见 / 0 雾里 / 2 无记录。
+
+    时间轴：visibility.csv 的 t 是 fine/demo 轴，和 fine.csv 同一个轴；
+    上屏的帧时间 t0 + i*dt 是 combat 轴，所以要减一次 off（t_combat = t_vis + off）。
+    """
+    by_key = defaultdict(list)
+    for ev in events:
+        by_key[ev["key"]].append(ev)
+    series = {}
+    for h in heroes:
+        evs = by_key.get(_vis_key(h), [])
+        arr = []
+        for i in range(nf):
+            v = visibility_at(evs, t0 + i * dt - off)
+            arr.append(2 if v is None else (1 if v else 0))
+        series[h] = arr
+    return {"hold": VIS_MIN_HOLD, "step": dt, "series": series}
+
+
 def build(
     match,
     t0,
@@ -1771,6 +1857,8 @@ def build(
             d = str(work_root)
     fine_path = os.path.join(d, "fine.csv")
     combat_path = os.path.join(d, "combat.jsonl")
+    # 下面帧循环里局部变量 d 会被「阵亡时刻」占用，目录路径先在这里定死
+    vis_path = os.path.join(d, "visibility.csv")
     for p in (fine_path, combat_path):
         if not os.path.exists(p):
             raise FightRenderError(f"缺少解析产物：{p}")
@@ -1915,6 +2003,10 @@ def build(
                 f"  窗口内阵亡：{h} @ " + ", ".join(f"{d:.1f}" for d in sorted(set(ds))),
                 file=sys.stderr,
             )
+
+    # 视野（新导出产物；老场次没有 visibility.csv 时 vision 为 None，页面照常画）
+    vision_events = read_visibility(vis_path)
+    vision = build_vision(vision_events, heroes, t0, nf, DT, off) if vision_events else None
 
     # DAMAGE 命中与可用坐标先建索引，供后续施法事件读取。
     cast_hits = defaultdict(list)
@@ -2299,6 +2391,9 @@ def build(
         "mods": sorted(mods, key=lambda s: s["t0"]),
         "ctrl": sorted(ctrl, key=lambda s: s["t"]),
         "fx": fx,
+        # 视野：{hold, step, series:{slug:[1 看见 / 0 雾里 / 2 无记录]}}，与 frames 同一帧网格。
+        # 口径是「这一位在不在**敌方**视野里」；没有 visibility.csv 的老场次为 None。
+        "vision": vision,
         "hue": HUE,
         "map": assets["map"],
         "avatars": assets["avatars"],
@@ -2359,6 +2454,7 @@ def build(
         "kills": len(kills),
         "mods": len(mods),
         "fx": len(fx),
+        "vision": len(vision_events),
         "icons": len(data["icons"]),
         "frames": nf,
         "avatar": f"{len(assets['avatars'])}/{len(heroes)}",
