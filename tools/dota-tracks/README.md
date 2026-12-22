@@ -19,13 +19,14 @@
 
 | 平台 | 文件 | 大小 | 链接方式 |
 |---|---|---|---|
-| Linux x86_64 | `bin/dota-tracks-linux-x64` | 1,291,008 B | `static-pie`（musl），`ldd` = `statically linked` |
-| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 1,155,584 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
+| Linux x86_64 | `bin/dota-tracks-linux-x64` | 1,356,544 B | `static-pie`（musl），`ldd` = `statically linked` |
+| Windows x86_64 | `bin/dota-tracks-windows-x64.exe` | 1,222,144 B | 仅依赖 `KERNEL32/msvcrt/ntdll`（系统自带） |
 
 两个都是 `panic=abort + lto + strip`，没有任何第三方运行库。
 （接视野之前是 877 KB / 735 KB；涨的是 gem 的 `EntityCollectors`，
 它的 `visibility` 方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。
-再加 `econ.csv` 又长了约 24 KB。）
+再加 `econ.csv` 又长了约 24 KB；第二批（`meta.json`/`lane.csv`/combat 新键/
+转发采集器回调/APM 与聊天轮盘）又长了约 65 KB / 66 KB。）
 
 已验证：
 
@@ -53,7 +54,7 @@ dota-tracks <demo> [stride_ticks=1] [--out 目录] [--no-fine]
 
 - **不给 `--out`**：stdout 出一份 `fine.csv`，`t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y`。
   插件走的就是这条路（`run_tracks`），前端 `read_fine` 零改动。
-- **给 `--out 目录`**：一次解析写出七个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
+- **给 `--out 目录`**：一次解析写出九个文件，替掉 Java 的 Snap / Dump / Eco / Fine：
 
   | 文件 | 内容 | 采样 |
   |---|---|---|
@@ -64,6 +65,8 @@ dota-tracks <demo> [stride_ticks=1] [--out 目录] [--no-fine]
   | `ward.csv` | 眼位 | 事件触发 |
   | `combat.jsonl` | 战斗日志 | 事件触发 |
   | `visibility.csv` | **团队视野掩码**：谁被对面看见了 | 状态变化时 |
+  | `meta.json` | 整场/整人附加数据（时钟、PlayerResource 计数器、选人、符文、买活、眼位离场、聊天事件、赛后元数据、出门装） | 解析结束一次性写出 |
+  | `lane.csv` | 前 10 分钟分路采样（每人每秒的 OpenDota 地图格子） | 每秒 |
 
 - stderr：诊断信息（耗时、tick 间隔分布、幻象数量）
 
@@ -154,10 +157,15 @@ building_gold,other_gold,comeback_gold,gold,kills,deaths,assists,streak
 | `creep_gold` … `comeback_gold` | 收入分项（小兵/英雄/野怪/建筑/其他/翻盘金） |
 | `kills` / `deaths` / `assists` / `streak` | K/D/A 与当前连杀 |
 
-**⚠ `game_t` 不是 `t`**。`t` 是录像里的绝对时间，`t=0` 时刻还在选人加载；
-`game_t` 才是「比赛进行到第几秒」。实测同一场差 **307 秒** —— 算 GPM/XPM
-必须用 `game_t`，用 `t` 会低一成多。反推方式是「最后一个 net_tick − 总时长」，
-`replay.tick` 不能用（它比 net_tick 小 496 tick，会让整列偏移 16 秒）。
+**⚠ `game_t` 不是 `t`**。`t` 是录像里的绝对时间（net_tick / 30），`t=0` 时刻还在选人加载；
+`game_t` 才是「比赛进行到第几秒」，等于 `t − start_offset`，`start_offset` 取游戏时钟的
+`game_start_time_s`（`CDOTAGamerulesProxy.m_pGameRules.m_flGameStartTime`，落在 net_tick 轴，
+本场 165.87 秒；`meta.json` 的 `clock.start_offset` 同值）。**旧算法**「最后一个
+net_tick − duration_s」把录像结尾的赛后结算尾段（实测约 145 秒）也算成了比赛时间，
+`game_t` 整体偏早 —— 已废弃，只在拿不到游戏时钟时才退回。
+
+修正后对照 OpenDota（9073189779）：第 5/10/15/19 分钟的 `earned_gold` 与 `gold_t` 差 ≤2
+（采样边界）、`last_hits` 与 `lh_t`、`earned_xp` 与 `xp_t` 逐点相等。
 
 **GPM / XPM 没有直接给**，因为那是「取数的人」该定的口径，而这里有两个坑：
 
@@ -172,6 +180,86 @@ GPM 与 `gold_per_min` 一致（Axe 70284 ÷ 37.02 分 = 1898.9 vs 1898）。
 买活另有 `combat.jsonl` 里的 `DOTA_COMBATLOG_BUYBACK` 事件，但 `atk` 是空的
 —— 买活事件的攻击者是空实体，玩家只能从 `value` 取（值是 `pid`）。
 两份数据可以互相校验：本场 2 条事件，对上 `gold_spent_buyback` 只有 2 个人非零。
+
+## 第二批产物：`meta.json` 与 `lane.csv`（2026-12-21）
+
+第一批补团战/分路时只用了老的五个产物；有一批 OpenDota 字段老产物里没有原料
+（控制时长、参团率、技能加点、神符、堆野、买活、选人、眼位离场、金币/经验来源、
+逐事件幻象标志……）。第二批把导出器扩了：**`EntityCollectors` 的回调补齐**
+（原来只转发实体/包末，没转发 `on_combat_log` / `on_chat_event` / `on_game_end`，
+所以 gem 采集到的 `players.total_stuns`、`runes`、`buybacks`、`draft`、`ward_events`、
+`interval_players` 全是空/默认值），解析结束后把 `finish_for_match` 的整包记录
+写进 `meta.json`；另外每秒采一次前 10 分钟的分路格子写 `lane.csv`。
+
+### `meta.json` 段说明
+
+| 段 | 内容 |
+|---|---|
+| `clock` | `duration_s` / `game_time_s` / `opendota_start_s` / `combat_log_start_s` / `game_start_time_s` / `net_tick_offset` / `game_start_tick` / `start_offset` / `last_tick` / `post_game_tick` / `pre_game_duration`（来自 `CMsgDotaMatch`） |
+| `players[10]` | 按 pid（0-9）：`teamfight_participation` / `firstblood_claimed` / `camps_stacked` / `creeps_stacked` / `obs_placed` / `sen_placed` / `rune_pickups` / `tower_kills`（来自 `CDOTA_PlayerResource` 终局计数与 `m_flTeamFightParticipation`）；`actions` / `actions_per_min`（`CDOTAUserMsg_SpectatorPlayerUnitOrders` 按 `order_type` 计数；APM = `floor(指令总数 / (duration + pre_game_duration) × 60)`，与 OpenDota 的 `actions` 字典和 `actions_per_min` 逐人相等）；`stuns_log` / `total_hero_damage` / `total_hero_healing` / `total_deaths`（战斗日志累计，仅供对照） |
+| `team_slots` | `[team, team_slot, pid]` 映射 |
+| `draft` | gem `DraftCollector` 的原始选人/禁用事件（读 GameRules 的 Selected/Banned 槽位；本局 Turbo 只看到 ban 槽位初始值，**不是** OpenDota 的 picks_bans） |
+| `runes` | 符文生成与去向（`spawn_tick` / `rune_type` / `outcome` / `player_id` / `used_tick`） |
+| `buybacks` | 买活花费（`m_iGoldSpentOnBuybacks` 跳变） |
+| `ward_events` | 眼位放置与离场：`player_id`（放置者）/ `type`（observer/sentry）/ `tick` / `x,y`（世界坐标）/ `expires_tick` / `killed_tick` / `killer`（拆眼者）/ `left_attacker` |
+| `chat` | 文字聊天（`tick` / `player_slot`（0-9）/ `channel` / `text`） |
+| `chat_events` | 结构化聊天事件（`tick` / `raw_s`（tick_start_raw_s）/ `type`（`DotaChatMessage` 枚举值）/ `value` / `p1..p5`）；**符文拾取是 `type == 22`**，`value` 是符文类型、`p1` 是 pid |
+| `chat_wheels` | 聊天轮盘（`CDOTAUserMsg_ChatWheel`，gem 没解这条消息，导出器用 `wants_inner_message`/`on_inner_message` 自己解）：`tick` / `raw_s` / `pid` / `key`（`chat_message_id`）；OpenDota 的 chat 条目 `type="chatwheel"` |
+| `meta_players[10]` | 赛后元数据 `CDotaMatchMetadata`：`ability_upgrades`（技能加点顺序，与 OpenDota 的 `ability_upgrades_arr` 逐人相等）、`stun_duration`（= OpenDota 的 `stuns`，逐人相等）、`observer_wards_placed` / `sentry_wards_placed` / `camps_stacked` / `wards_dewarded` / `level_up_times` |
+| `picks_bans` | 赛后总结 `CMsgDotaMatch.picks_bans`（与 OpenDota 的 `picks_bans` 完全相等） |
+| `starting_items` | 出门装（开局装备栏读到的初始物品，`game_time_s` 约 −59；OpenDota 的 `purchase_log` 把它们记在开赛前） |
+| `pauses` | 暂停区间（回放 tick） |
+
+### `lane.csv`
+
+`t,pid,x,y` —— 前 10 分钟（`LANE_WINDOW_S = 600`）每人每秒一个 OpenDota 地图格子
+（`LaneSample::cell()`，含 OpenDota 的 round 规则）。分析层据此复算
+`lane` / `lane_role` / `is_roaming`（实测 9073189779 与 OpenDota 10/10 相等）。
+
+### 时间轴统一（同一轮补的）
+
+修了一个第一批之前就存在的轴偏差：`ward.csv` / `visibility.csv` / `fine.csv`
+的 `t`（以及 fine 的 `tick` 列）原来按**回放 tick**写（`tick/30`），而 `hp.csv` /
+`econ.csv` / `combat.jsonl` 按 **net tick（引擎时间轴）**写 —— 两者差
+`net_tick_offset`（本场 590 tick = 19.67 秒）。现在三者的 `t` 都加上了这个偏移，
+全部产物同轴：ward 首条 133.3 与 combat 的守卫 ITEM 施放 133.33 对齐；
+visibility 首行 105.93 与 hp 首行 106.0 对齐；`dota_fight_html.calibrate(fine, combat)`
+的 OFF 从约 19.6 变成 −0.1（34 票）。下游 `read_wards` / `read_visibility` 不用改。
+
+`meta.json` 里的事件 tick 仍是回放 tick，由分析层用 `clock.net_tick_offset` /
+`clock.start_offset` 换算。
+
+### `combat.jsonl` 第二批新增键
+
+老字段 `t/type/atk/tgt/inf/val/at/tt/mdur/src` 不变，行尾追加（缺省不写）：
+
+| 键 | 含义 |
+|---|---|
+| `tick` | 回放 tick（**所有行都有**） |
+| `g` | 比赛秒（`game_time_s`；没有的条目用回放时钟按 tick 换算） |
+| `ai` / `ti` | `attacker_is_illusion` / `target_is_illusion`（只在为真时写） |
+| `stun` | `stun_duration`（只在 >0 时写） |
+| `wl` | `will_reincarnate`（只在为真时写） |
+| `gr` / `xr` | GOLD / XP 事件的原因码（只在对应事件写，0 也写） |
+| `rt` | `PICKUP_RUNE` 的符文类型（只在符文事件写） |
+| `vn` | `PURCHASE` 的物品 key（`value_name`，只在购买事件写） |
+| `dt` | 伤害类型（`physical`/`magical`/`pure`/`others`，只在有值时写） |
+| `al` | 技能等级（只在 >0 时写） |
+
+另外 `PICKUP_RUNE` 事件以前 `t=0`（聊天事件派生、没有时间戳），现在 `t` 用
+`g + start_offset` 落到引擎时间轴，`g` 是比赛秒。
+
+**对照 OpenDota 9073189779（已解析基准）**：`damage` / `damage_inflictor` /
+`damage_targets` / `hero_hits` / `max_hero_hit` / `damage_taken` /
+`damage_inflictor_received` / `ability_uses` / `item_uses` / `killed` / `killed_by` /
+`kill_streaks` / `multi_kills` / `gold_reasons` / `xp_reasons` / `actions` 全部 10/10 相等
+（逐事件幻象标志替代了第一批按 `modifier_illusion` 窗口的近似）；
+`actions_per_min` 10/10 相等；`purchase_log` 序列 10/10 相等（时间差 ≤0.6 秒）；
+`runes_log` 10/10 相等（用 `raw_s − opendota_start_s` 对齐 OpenDota 的整秒口径）；
+`obs_left_log` / `sen_left_log` 10/10 相等（`attackername` 是拆眼者）；`picks_bans` 完全相等；
+`chat` 2 条聊天轮盘（time/slot/key）完全相等。
+
+**没解到的**：`party_size`（匹配分组信息只存在于平台侧，DEM 本身没有）。
 
 ## 与 Java Fine 的差异（实测，同场 9079515339）
 

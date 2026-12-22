@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 gem-core = { path = "../gem_dota-0.16.0/crates/gem-core" }
+# 与 gem-core 同版本；只用来解两条 gem 没处理的内层消息
+# （SpectatorPlayerUnitOrders → APM 原料、ChatWheel → 聊天轮盘）。
+prost = "0.14"
 
 [profile.release]
 strip = true

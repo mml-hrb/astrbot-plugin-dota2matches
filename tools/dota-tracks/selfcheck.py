@@ -1,4 +1,4 @@
-"""接线自检：导出器七产物 -> 分析层解析 -> 关键指标。
+"""接线自检：导出器九产物 -> 分析层解析 -> 关键指标。
 
 不属于插件发布内容，验证完可删。
 
@@ -7,11 +7,12 @@
 两个层次都测：
 
 1. **插件实际路径** ``run_tracks`` —— 只出 ``fine.csv``，喂 ``read_fine``。
-2. **全量路径** ``--out`` —— 七个产物一起出，量「导出端全量、分析端过滤」
+2. **全量路径** ``--out`` —— 九个产物一起出，量「导出端全量、分析端过滤」
    是否真的成立（hp.csv 里幻象多，``_read_hp`` 收完后每个英雄只剩一组）。
 """
 import asyncio
 import collections
+import json
 import os
 import subprocess
 import sys
@@ -44,10 +45,10 @@ def check_fine(binary, out_csv):
 
 
 def check_all(binary):
-    """全量路径：七个产物，走插件真实调用的 run_tracks_all。"""
+    """全量路径：九个产物，走插件真实调用的 run_tracks_all。"""
     asyncio.run(P.run_tracks_all(binary, DEM, WORK, stride=STRIDE))
     for name in ("fine.csv", "hp.csv", "ward.csv", "items.csv", "econ.csv",
-                 "combat.jsonl", "visibility.csv"):
+                 "combat.jsonl", "visibility.csv", "meta.json", "lane.csv"):
         p = os.path.join(WORK, name)
         assert os.path.exists(p), "缺产物 %s" % name
         print("  %-14s %6d KB" % (name, os.path.getsize(p) // 1024))
@@ -103,7 +104,36 @@ def check_all(binary):
     assert not empty, "这些英雄全程没有一件装备，八成是列定位错了：%s" % empty
 
     check_econ()
+    check_meta()
     return hp, combat, wards, vis, kept
+
+
+def check_meta():
+    """第二批产物：meta.json 与 lane.csv 的形状自检。"""
+    with open(os.path.join(WORK, "meta.json"), encoding="utf-8") as fh:
+        meta = json.load(fh)
+    clock = meta.get("clock") or {}
+    assert clock.get("start_offset") is not None, \
+        "meta.json 缺 clock.start_offset（econ.game_t 会算错）"
+    assert len(meta.get("players") or []) == 10, "meta.players 不是 10 人"
+    assert all(p.get("actions_per_min") is not None for p in meta["players"]), \
+        "meta.players 缺 actions_per_min（APM 没采到）"
+    assert len(meta.get("meta_players") or []) == 10, "meta.meta_players 不是 10 人"
+    for p in meta["meta_players"]:
+        assert p.get("ability_upgrades"), "pid %s 没有技能加点" % p.get("pid")
+    assert meta.get("ward_events"), "meta.ward_events 为空"
+    print("  meta.json: start_offset=%.2f | players %d | draft %d | runes %d | "
+          "buybacks %d | ward_events %d | chat_events %d | picks_bans %d"
+          % (clock["start_offset"], len(meta["players"]), len(meta.get("draft") or []),
+             len(meta.get("runes") or []), len(meta.get("buybacks") or []),
+             len(meta.get("ward_events") or []), len(meta.get("chat_events") or []),
+             len(meta.get("picks_bans") or [])))
+    with open(os.path.join(WORK, "lane.csv"), encoding="utf-8") as fh:
+        lines = fh.readlines()
+    assert len(lines) > 100, "lane.csv 行数太少：%d" % len(lines)
+    pids = {line.split(",")[1] for line in lines[1:] if "," in line}
+    assert len(pids) == 10, "lane.csv 只覆盖 %d 人" % len(pids)
+    print("  lane.csv %d 行（%d 人）" % (len(lines) - 1, len(pids)))
 
 
 def check_econ():

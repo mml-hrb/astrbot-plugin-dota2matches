@@ -49,6 +49,7 @@ try:  # 插件目录被作为包加载时的相对导入
         dota_chat,
         dota_conv,
         dota_cron,
+        dota_dem_facts,
         dota_esports,
         dota_fight_commentary,
         dota_fight_html,
@@ -126,6 +127,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     import dota_chat  # type: ignore[no-redef]
     import dota_conv  # type: ignore[no-redef]
     import dota_cron  # type: ignore[no-redef]
+    import dota_dem_facts  # type: ignore[no-redef]
     import dota_esports  # type: ignore[no-redef]
     import dota_fight_commentary  # type: ignore[no-redef]
     import dota_fight_html  # type: ignore[no-redef]
@@ -1651,7 +1653,10 @@ class Dota2Plugin(Star):
         engine = self._replay_engine_dir()
         workdir = os.path.join(engine, "replays", str(match_id))
         os.makedirs(workdir, exist_ok=True)
-        required = ("combat.jsonl", "hp.csv", "items.csv", "econ.csv")
+        # meta.json / lane.csv 是第二批新增产物（控制时长、参团率、APM、符文、
+        # 选人、眼位离场、分路格子）；缺它们就是旧导出器的老缓存，不能当命中。
+        required = ("combat.jsonl", "hp.csv", "items.csv", "econ.csv",
+                    "meta.json", "lane.csv")
         if all(os.path.isfile(os.path.join(workdir, name))
                and os.path.getsize(os.path.join(workdir, name)) > 0 for name in required):
             logger.info(f"[dota2] 比赛 {match_id} 命中本地 DEM 缓存（econ.csv等产物齐全）")
@@ -1675,7 +1680,7 @@ class Dota2Plugin(Star):
         if tracks:
             self._jobs.stage("正在本地解析 DEM，提取经济、装备与战斗记录")
             await dota_replay_parse.run_tracks_all(tracks, demo, workdir, stride=2, skip_fine=True)
-            Path(workdir, "cache_version").write_text("4", encoding="utf-8")
+            Path(workdir, "cache_version").write_text("5", encoding="utf-8")
             self._schedule_cache_prune(match_id)
         else:
             java = self._replay_runtime().java
@@ -1720,6 +1725,8 @@ class Dota2Plugin(Star):
             else:
                 heroes = await self._heroes()
                 self._attach_dem_teamfights(match, match_id, heroes)
+                self._attach_dem_lanes(match, match_id, heroes)
+                self._attach_dem_facts(match, match_id, heroes)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[dota2] 本地录像不可用，切换备用解析：{exc}")
             match = None
@@ -2015,6 +2022,82 @@ class Dota2Plugin(Star):
         except (OSError, ValueError, TypeError, KeyError) as exc:
             logger.warning(f"[dota2] 比赛 {match_id} 经济快照不可用：{exc}")
             return False
+
+    def _attach_dem_lanes(
+        self, match: dict, match_id: int, heroes: dict[int, dict] | None = None
+    ) -> int:
+        """用本地 DEM 的 hp.csv 位置轨迹补 ``lane_role``（未解析局没有这个字段）。"""
+        players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
+        if not players or all(p.get("lane_role") is not None for p in players):
+            return 0
+        workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
+        hp_path = os.path.join(workdir, "hp.csv")
+        if not os.path.isfile(hp_path):
+            return 0
+        try:
+            hp_series = dota_replay_parse._read_hp(hp_path)
+            combat_path = os.path.join(workdir, "combat.jsonl")
+            if not os.path.isfile(combat_path):
+                return 0
+            offsets = dota_replay_parse.calibrate(
+                dota_replay_parse._read_combat(combat_path), hp_series, match
+            )
+            demo_to_match = float(offsets.get("demo_to_combatlog") or 0) - float(
+                offsets.get("combatlog_to_match") or 0
+            )
+            if not demo_to_match:
+                # 标不出 demo→比赛时间 的偏移时窗口会落进赛前基地阶段，宁可不推。
+                return 0
+            hero_npc: dict[int, str] = {}
+            for player in players:
+                try:
+                    hero_id = int(player.get("hero_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                info = (heroes or {}).get(hero_id)
+                npc = (info or {}).get("name") if isinstance(info, dict) else None
+                if npc:
+                    hero_npc[hero_id] = str(npc)
+            return dota_replay_parse.attach_lanes_from_hp(
+                match, hp_series, demo_to_match, hero_npc
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning(f"[dota2] 比赛 {match_id} 分路推断不可用：{exc}")
+            return 0
+
+    def _attach_dem_facts(
+        self, match: dict, match_id: int, heroes: dict[int, dict] | None = None
+    ) -> bool:
+        """用现有 DEM 产物补 OpenDota 口径的玩家/比赛派生字段（不改导出器）。
+
+        覆盖伤害构成、击杀网络、技能/物品使用、目标资源、眼位、存活时长、
+        对线效率、关键事件时间轴与逐分钟伤害/治疗曲线；没有原料的字段
+        （控制时长/参团率/加点/神符/堆野/APM 等）留给 ``parsed_gaps`` 如实列出。
+        """
+        workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
+        combat_path = os.path.join(workdir, "combat.jsonl")
+        hp_path = os.path.join(workdir, "hp.csv")
+        if not (os.path.isfile(combat_path) and os.path.isfile(hp_path)):
+            return False
+        try:
+            combat = dota_replay_parse._read_combat(combat_path)
+            if not combat:
+                return False
+            hp_series = dota_replay_parse._read_hp(hp_path)
+            offsets = dota_replay_parse.calibrate(combat, hp_series, match)
+            result = dota_dem_facts.attach_dem_facts(
+                match, workdir, heroes, offsets, combat=combat, hp_series=hp_series
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning(f"[dota2] 比赛 {match_id} 本地 DEM 派生字段不可用：{exc}")
+            return False
+        if not result:
+            return False
+        logger.info(
+            f"[dota2] 比赛 {match_id} 本地 DEM 派生字段已补"
+            f"（眼位归属 {result.get('assigned_wards', 0)} 条）"
+        )
+        return True
 
     def _attach_dem_teamfights(
         self, match: dict, match_id: int, heroes: dict[int, dict] | None = None
@@ -2387,6 +2470,9 @@ class Dota2Plugin(Star):
         dem_ready = self._attach_dem_econ(match, match_id)
         if dem_ready and not match.get("teamfights"):
             self._attach_dem_teamfights(match, match_id, heroes)
+        if dem_ready:
+            self._attach_dem_lanes(match, match_id, heroes)
+            self._attach_dem_facts(match, match_id, heroes)
         _, parsed_note = parsed_state(match)
         self._jobs.stage(f"整理复盘数据：{parsed_note}")
         logger.info(f"[dota2] 比赛 {match_id} 报告数据完整度：{parsed_note}")
@@ -5391,6 +5477,9 @@ class Dota2Plugin(Star):
         dem_ready = self._attach_dem_econ(match, match_id)
         if dem_ready and not match.get("teamfights"):
             self._attach_dem_teamfights(match, match_id, heroes)
+        if dem_ready:
+            self._attach_dem_lanes(match, match_id, heroes)
+            self._attach_dem_facts(match, match_id, heroes)
         state = dota_parse.parse_state(match)
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
@@ -7599,6 +7688,9 @@ class Dota2Plugin(Star):
         dem_ready = self._attach_dem_econ(match, match_id)
         if dem_ready and not match.get("teamfights"):
             self._attach_dem_teamfights(match, match_id, heroes)
+        if dem_ready:
+            self._attach_dem_lanes(match, match_id, heroes)
+            self._attach_dem_facts(match, match_id, heroes)
         parse_state = dota_parse.parse_state(match)
 
         # ---------- 本地 DEM 缺失：后台获取录像并解析 ----------
@@ -8260,7 +8352,9 @@ class Dota2Plugin(Star):
         marker = os.path.join(workdir, "cache_version")
         # econ.csv was added after cache version 3; force one reparse so older
         # replay folders cannot silently bypass local economic facts.
-        want_version = "4"
+        # 5：第二批新增 meta.json / lane.csv 并把 ward/visibility/fine 的时间轴
+        # 统一到引擎轴（旧产物早 19.67 秒）—— 老缓存同样强制重解析一次。
+        want_version = "5"
         if os.path.exists(combat_path):
             try:
                 with open(marker, encoding="utf-8") as fh:
@@ -8269,7 +8363,7 @@ class Dota2Plugin(Star):
                 cached_version = ""
             if cached_version != want_version:
                 for name in ("combat.jsonl", "hp.csv", "ward.csv", "items.csv",
-                             "fine.csv"):
+                             "fine.csv", "meta.json", "lane.csv"):
                     try:
                         os.remove(os.path.join(workdir, name))
                     except OSError:
@@ -8293,7 +8387,8 @@ class Dota2Plugin(Star):
                 #
                 # 代价是要重下 37 MB 的 demo（解析完就删了）。可接受：
                 # 老缓存只会在第一次访问时补一次，之后长期命中。
-                for name in ("combat.jsonl", "hp.csv", "ward.csv", "items.csv"):
+                for name in ("combat.jsonl", "hp.csv", "ward.csv", "items.csv",
+                             "meta.json", "lane.csv"):
                     try:
                         os.remove(os.path.join(workdir, name))
                     except OSError:

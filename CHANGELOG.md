@@ -9,6 +9,17 @@
 
 ---
 
+## v2.11.17 — 2026-12-22
+
+- **本地 DEM 解析补齐 OpenDota 字段（两批）**：新增 `dota_dem_facts.py`，只读本地导出产物补回伤害构成 / 击杀网络 / 目标资源 / 技能与道具使用 / 眼位归属 / 对线效率 / 存活时长 / 关键事件等。导出器 `dota-tracks` 补 `meta.json`（PlayerResource 计数、技能加点、控制时长、参团率、APM、符文、买活、选人、眼位离场、聊天轮盘、出门装）与 `lane.csv`（前 10 分钟地图格子），转发 `on_combat_log` / `on_chat_event` / `on_game_end` 给采集器；`combat.jsonl` 追加 tick / 比赛秒 / 幻象标志 / 原因码 / 物品 key 等新键；修 `econ.csv` 的 `game_t` 开赛点漂移与 `PICKUP_RUNE` 时间为 0；`ward.csv` / `visibility.csv` / `fine.csv` 时间轴统一到引擎轴（原早 `net_tick_offset/30` ≈ 19.67 秒）；重编 Linux / Windows 二进制（两平台产物 md5 一致）。
+- **号位推断按模式取补刀**：加速模式取第 5 分钟、普通匹配取第 10 分钟（`position_lh_minute`）；未解析局从 `hp.csv` 轨迹推 `lane_role`（`attach_lanes_from_hp`），号位文案与提示词同步。
+- **缺口不再静默**：`parsed_gaps()` 的 DEM 分支按「字段是否真的挂上」逐项列缺（现仅剩组队人数），`parsed_state` 文案同步；`wl`（不朽盾 / 冥魂续命假死）跳过不计击杀。
+- **缓存升级**：`cache_version` 4 → 5（旧缓存强制重解析一次），`_ensure_local_replay` 必需产物与清理白名单加 `meta.json` / `lane.csv`。
+- **回放视野与新英雄译名**：`dota_fight_html` 读 `visibility.csv` 渲染每帧敌方视野（含抖动过滤）；`dota_zh` 新英雄补译以英文名为键（修数字 ID 被译成「一百五十」）。新增 `test_dem_facts.py` / `test_fight_vision.py`。
+- 全仓 199 项单测通过。
+
+---
+
 ## v2.11.16 — 2026-12-17
 
 - **团战完全由本地 DEM 生成，不依赖 OpenDota `teamfights`**：将 `combat.jsonl` 英雄阵亡事件按时间、阵亡地点和换人条件聚成团战段，补入报告中的团战列表及候选清单；复用本地英雄/时钟映射，未知英雄或无法校准比赛时间时不猜玩家/时间。

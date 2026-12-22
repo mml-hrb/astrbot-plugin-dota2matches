@@ -54,6 +54,8 @@ _STRAY_FILES = (
     "ward.csv",
     "items.csv",
     "fine.csv",
+    "meta.json",
+    "lane.csv",
 )
 
 

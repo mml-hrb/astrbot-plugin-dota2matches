@@ -569,6 +569,109 @@ def calibrate(combat: list[dict], hp_series: dict[str, list], match: dict) -> di
     return {"demo_to_combatlog": a, "combatlog_to_match": b}
 
 
+# ----------------------------------------------------------------------
+# 分路：从 hp.csv 的位置轨迹推 lane_role（未解析局 OpenDota 不给这个字段）
+# ----------------------------------------------------------------------
+
+#: 分路推断：距中路对角线（``x - y = 0``）多远算「在边路」（Dota 世界坐标）。
+#: 实测 9073189779 前 10 分钟：上路样本的 x-y 中位数约 -10000，下路约 +10000，
+#: 中路在 ±1500 内；±3000 能把三条带干净分开。
+LANE_DIFF_THRESHOLD = 3000.0
+#: 分路推断：某一条路占采样点的比例下限。达不到的视为游走/没有固定分路，不写。
+LANE_MIN_SHARE = 0.4
+#: 分路推断：最少采样点数（hp.csv 约 2.5 秒一行，10 分钟约 240 行）。
+LANE_MIN_SAMPLES = 20
+
+
+def attach_lanes_from_hp(
+    match: dict,
+    hp_series: dict[str, list],
+    demo_to_match: float,
+    hero_npc: dict[int, str],
+    window_minutes: int | None = None,
+) -> int:
+    """从 DEM 的 hp.csv 位置轨迹推 ``lane_role``（只补缺失的玩家），返回写入人数。
+
+    未解析局（OpenDota ``version=None``）的 player 没有 ``lane_role`` / ``lh_t``，
+    号位推断于是全员落空。本地 DEM 的 hp.csv 有每 2.5 秒的英雄坐标，可以按
+    「前 N 分钟站在哪条路上」补回分路：
+
+    * 采样点取比赛时间 ``[0, window_minutes]`` 分钟（``window_minutes`` 缺省：
+      加速模式 5 分钟、其余 10 分钟 —— 与号位补刀采样点同一口径）；
+    * 按 ``x - y`` 分带：``< -阈值`` 上路、``|x - y| <= 阈值`` 中路、``> 阈值`` 下路；
+    * 占比最高且 ``>= LANE_MIN_SHARE`` 的那条带作为分路，按阵营映射成
+      OpenDota 的 ``lane_role``：天辉（``player_slot < 128``）下路=优势路(1)、
+      上路=劣势路(3)；夜魇（``player_slot >= 128``）上路=优势路(1)、下路=劣势路(3)；
+      中路恒为 2；
+    * 游走（两条边路占比接近、都不到下限）或样本太少的不写，保持 ``None``，
+      交给上层照实说「分路未知」。
+
+    ``demo_to_match`` 由 :func:`calibrate` 的 ``demo_to_combatlog - combatlog_to_match``
+    得到（比赛时间 = demo 时间 + 该偏移）。
+    """
+    players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
+    if not players:
+        return 0
+    if window_minutes is None:
+        try:
+            turbo = int(match.get("game_mode")) == 23
+        except (TypeError, ValueError):
+            turbo = False
+        window_minutes = 5 if turbo else 10
+    window_end = max(1, int(window_minutes)) * 60.0
+    offset = float(demo_to_match or 0.0)
+    written = 0
+    for player in players:
+        if player.get("lane_role") is not None:
+            continue
+        try:
+            slot = int(player.get("player_slot"))
+            hero_id = int(player.get("hero_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        npc = hero_npc.get(hero_id)
+        rows = hp_series.get(npc) if npc else None
+        if not rows:
+            continue
+        top = mid = bot = 0
+        for row in rows:
+            if len(row) < 9:
+                continue
+            try:
+                t = float(row[0]) + offset
+                if t < 0 or t > window_end:
+                    continue
+                x = float(row[7])
+                y = float(row[8])
+            except (TypeError, ValueError):
+                continue
+            if x != x or y != y:  # NaN
+                continue
+            diff = x - y
+            if diff < -LANE_DIFF_THRESHOLD:
+                top += 1
+            elif diff > LANE_DIFF_THRESHOLD:
+                bot += 1
+            else:
+                mid += 1
+        total = top + mid + bot
+        if total < LANE_MIN_SAMPLES:
+            continue
+        lane, count = max((("top", top), ("mid", mid), ("bot", bot)), key=lambda kv: kv[1])
+        if count / total < LANE_MIN_SHARE:
+            continue
+        radiant = slot < 128
+        if lane == "mid":
+            role = 2
+        elif lane == "top":
+            role = 3 if radiant else 1
+        else:
+            role = 1 if radiant else 3
+        player["lane_role"] = role
+        written += 1
+    return written
+
+
 # ======================================================================
 # 数据块
 # ======================================================================

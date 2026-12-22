@@ -12,11 +12,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use gem_core::collectors::EntityCollectors;
-use gem_core::replay::{EntityReplayState, Replay, ReplayObserver, parse_replay_file};
+use gem_core::binary::InnerMessage;
+use gem_core::collectors::{EntityCollectors, MatchCollectorRecords};
+use gem_core::proto::{
+    CdotaUserMsgChatWheel, CdotaUserMsgSpectatorPlayerUnitOrders, EDotaUserMessages,
+};
+use gem_core::replay::{ChatEvent, EntityReplayState, Replay, ReplayObserver, parse_replay_file};
 use gem_core::schema::{FieldPath, FieldValue, SendTableSchema};
 use gem_core::state::combat_log::CombatLogEntry;
 use gem_core::state::entities::{Entity, EntityOp, resolve_field};
+use prost::Message;
 
 const TICKS_PER_SECOND: f64 = 30.0;
 const CELL_SIZE: f64 = 128.0;
@@ -284,6 +289,15 @@ struct Tracks {
     wards: HashMap<u32, WardRow>,
     ward_paths: HashMap<Option<u32>, WardPaths>,
     combat: Vec<CombatRow>,
+    /// 玩家操作指令计数（`CDOTAUserMsg_SpectatorPlayerUnitOrders`）：
+    /// `[pid][order_type] → 次数`。APM 的原料（OpenDota 的 `actions` 字典）。
+    actions: [HashMap<i32, u32>; 10],
+    /// 聊天轮盘（`CDOTAUserMsg_ChatWheel`）：(tick, tick_start_raw_s, pid, chat_message_id)。
+    /// gem 只解了文字聊天与结构化 ChatEvent，这条用户消息没处理。
+    chat_wheels: Vec<(u32, Option<i64>, i32, u32)>,
+    /// 回放 tick → net tick 的差（`on_tick_start` 里每次刷新，实测恒定 590）。
+    /// ward / visibility / fine 的 `t` 列都加上它，与 hp/econ/combat 同轴。
+    net_offset: i64,
     /// gem 自带的采集器，只为了 `visibility`（团队视野掩码）。
     /// 它的方法是 `pub(super)`，外部拿不到，只能挂整包再挑一个字段用。
     collectors: Option<EntityCollectors>,
@@ -419,6 +433,34 @@ struct CombatRow {
     tt: i64,
     mdur: f64,
     src: String,
+    /// CombatLogEntry.getLocationX/Y：ABILITY 是施法点，DAMAGE 是命中点（Dump.java 同名字段）。
+    /// 没带坐标的事件写 null（下游按「有没有坐标」决定要不要用）。
+    x: Option<f32>,
+    y: Option<f32>,
+    /// 回放 tick（PICKUP_RUNE 之类只有 tick 没有时间戳的事件靠它换算时间）。
+    tick: u32,
+    /// 比赛第几秒：优先 gem 按 OpenDota 口径算好的 `game_time_s`（整数秒），
+    /// 没有就用回放时钟按 tick 精确换算（PICKUP_RUNE 这种聊天事件派生条目）。
+    g: Option<f64>,
+    /// 攻击方 / 目标是不是幻象（CombatLogEntry 自带的逐事件标志，替代分析层按
+    /// modifier_illusion 时间窗猜的那套近似）。
+    ai: bool,
+    ti: bool,
+    /// 控制时长（秒）。DAMAGE/ABILITY 等条目上带，0 表示没控。
+    stun: f32,
+    /// 目标会复活（不朽盾 / 冥魂续命）：这类 DEATH 不算击杀，OpenDota 也不计。
+    wl: bool,
+    /// GOLD 事件的收入原因码 / XP 事件的经验原因码（只有对应事件才有值）。
+    gr: Option<i64>,
+    xr: Option<i64>,
+    /// PICKUP_RUNE 的符文类型（`rune_type` 原始值）。
+    rt: Option<u32>,
+    /// PURCHASE 的物品 key（`value_name`，OpenDota 的 purchase_log 就用它）。
+    vn: String,
+    /// 伤害类型：""/"physical"/"magical"/"pure"/"others"。
+    dt: &'static str,
+    /// 技能等级（ABILITY 事件）。
+    al: i64,
 }
 
 impl Tracks {
@@ -446,6 +488,9 @@ impl Tracks {
             wards: HashMap::new(),
             ward_paths: HashMap::new(),
             combat: Vec::new(),
+            actions: std::array::from_fn(|_| HashMap::new()),
+            chat_wheels: Vec::new(),
+            net_offset: 0,
             // catalog 只影响 draft 段的英雄名，我们不用；换 60 tick 的信使采样间隔。
             collectors: Some(EntityCollectors::new(std::iter::empty(), 60)),
         }
@@ -493,6 +538,11 @@ impl ReplayObserver for Tracks {
 
     fn on_tick_start(&mut self, replay: &Replay, net_tick: u32) {
         self.tick_seen.push(net_tick);
+        // 回放 tick ↔ net tick（引擎时间轴）的固定差。实体回调（ward/fine）拿到的
+        // tick 是回放 tick，而 hp/econ/combat 的时间戳是 net tick 轴 —— 差
+        // `net_offset`（本场 590 tick ≈ 19.67 秒）。不统一的话 ward.csv /
+        // visibility.csv / fine.csv 会比其它产物整体早 19.67 秒。
+        self.net_offset = i64::from(net_tick) - i64::from(replay.tick);
         if let Some(c) = self.collectors.as_mut() {
             c.on_tick_start(replay, net_tick);
         }
@@ -659,7 +709,7 @@ impl ReplayObserver for Tracks {
                 .or_insert_with(|| WardPaths::build(schema, entity));
             let Some((x, y)) = paths.pos(entity) else { return };
             let team = e_get(entity, &paths.team).and_then(as_f64).unwrap_or(0.0) as i64;
-            let t = f64::from(tick) / TICKS_PER_SECOND;
+            let t = (i64::from(tick) + self.net_offset) as f64 / TICKS_PER_SECOND;
             let row = self.wards.entry(entity.index).or_insert_with(|| WardRow {
                 class: name.to_string(),
                 index: entity.index,
@@ -777,14 +827,21 @@ impl ReplayObserver for Tracks {
     }
 
     fn on_combat_log(&mut self, entry: &CombatLogEntry) {
+        // 采集器也要看战斗日志：控制时长（players.total_stuns）、目标物（objectives）
+        // 和眼位都靠 on_combat_log。之前没转发，它们拿到的全是空。
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_combat_log(entry);
+        }
+        let kind = entry.log_type.as_str();
         let t = entry
             .timestamp_s
             .map(f64::from)
             .or(entry.game_time_s.map(|v| v as f64))
-            .unwrap_or(0.0);
+            // PICKUP_RUNE 由聊天事件派生，没有时间戳；按 tick 落到录像时间轴。
+            .unwrap_or_else(|| f64::from(entry.tick) / TICKS_PER_SECOND);
         self.combat.push(CombatRow {
             t,
-            ty: format!("DOTA_COMBATLOG_{}", entry.log_type.as_str()),
+            ty: format!("DOTA_COMBATLOG_{kind}"),
             atk: entry.attacker_name.to_string(),
             tgt: entry.target_name.to_string(),
             inf: entry.inflictor_name.to_string(),
@@ -793,7 +850,89 @@ impl ReplayObserver for Tracks {
             tt: entry.target_team.unwrap_or(0) as i64,
             mdur: entry.modifier_duration_s.unwrap_or(0.0) as f64,
             src: entry.damage_source_name.to_string(),
+            x: entry.location_x.filter(|v| v.is_finite()),
+            y: entry.location_y.filter(|v| v.is_finite()),
+            tick: entry.tick,
+            g: entry.game_time_s.map(|v| v as f64),
+            ai: entry.attacker_is_illusion,
+            ti: entry.target_is_illusion,
+            stun: entry.stun_duration,
+            wl: entry.will_reincarnate,
+            gr: (kind == "GOLD").then_some(entry.gold_reason),
+            xr: (kind == "XP").then_some(entry.xp_reason),
+            rt: entry.rune_type,
+            vn: entry.value_name.to_string(),
+            dt: entry.damage_type,
+            al: entry.ability_level,
         });
+    }
+
+    fn on_chat_event(&mut self, event: &ChatEvent) {
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_chat_event(event);
+        }
+    }
+
+    fn on_game_end(&mut self, replay: &Replay) {
+        if let Some(c) = self.collectors.as_mut() {
+            c.on_game_end(replay);
+        }
+    }
+
+    /// 除 gem 自己处理的消息外，还要看两类用户消息：
+    /// `CDOTAUserMsg_SpectatorPlayerUnitOrders`（APM 的原料）与
+    /// `CDOTAUserMsg_ChatWheel`（聊天轮盘；gem 只解了文字聊天与 ChatEvent）。
+    fn wants_inner_message(&self, type_id: u32) -> bool {
+        type_id == EDotaUserMessages::DotaUmSpectatorPlayerUnitOrders as u32
+            || type_id == EDotaUserMessages::DotaUmChatWheel as u32
+    }
+
+    fn on_inner_message(&mut self, replay: &Replay, message: &InnerMessage) {
+        let tid = message.type_id;
+        if tid == EDotaUserMessages::DotaUmSpectatorPlayerUnitOrders as u32 {
+            let Ok(msg) = CdotaUserMsgSpectatorPlayerUnitOrders::decode(message.data.as_slice())
+            else {
+                return;
+            };
+            let Some(entindex) = msg.entindex.filter(|v| *v >= 0) else {
+                return;
+            };
+            let Some(manager) = replay.entity_manager.as_ref() else {
+                return;
+            };
+            let Some(entity) = manager.find(entindex as u32) else {
+                return;
+            };
+            let Some(sid) = entity.serializer else {
+                return;
+            };
+            let schema = manager.schema();
+            // 与 OpenDota 的 getPlayerSlotFromEntity 同口径：entindex 指向
+            // CDOTAPlayer 实体，按 m_nPlayerID → m_iPlayerID → m_iPlayerOwnerID
+            // 回退。实测本版 gem 读到的值就是 0-9 的玩家号（不再除 2：
+            // 除 2 会把 0/1、2/3… 并到同一人，且夜魇 5-9 全落进 2-4）。
+            let slot = ["m_nPlayerID", "m_iPlayerID", "m_iPlayerOwnerID"]
+                .iter()
+                .filter_map(|n| resolve_field(schema, sid, n))
+                .find_map(|p| entity.state.get(&p).and_then(as_f64))
+                .map(|v| v as i64)
+                .filter(|v| (0..10).contains(v));
+            let Some(slot) = slot else { return };
+            let order = msg.order_type.unwrap_or(0);
+            *self.actions[slot as usize].entry(order).or_insert(0) += 1;
+        } else if tid == EDotaUserMessages::DotaUmChatWheel as u32 {
+            let Ok(msg) = CdotaUserMsgChatWheel::decode(message.data.as_slice()) else {
+                return;
+            };
+            let pid = msg.player_id.unwrap_or(-1);
+            let key = msg.chat_message_id.unwrap_or(u32::MAX);
+            if (0..10).contains(&pid) {
+                // 记 tick_start_raw_s（整秒，与 chat_events 同口径）：
+                // OpenDota 的 chat 时间是 raw_s − opendota_start_s。
+                self.chat_wheels
+                    .push((replay.tick, replay.clock.tick_start_raw_s, pid, key));
+            }
+        }
     }
 }
 
@@ -844,10 +983,39 @@ fn main() -> ExitCode {
     // 拿它当终点会让 game_t 整体偏移。
     let last_tick = obs.tick_seen.iter().copied().max().unwrap_or(replay.tick);
     let t_end = f64::from(last_tick) / TICKS_PER_SECOND;
-    let start_offset = replay.clock.duration_s.map(|d| t_end - d as f64);
+    // 开赛点：`game_start_time_s` 是引擎时间轴（= net_tick/30）上的开赛秒数，
+    // 而 hp/econ/ward 的 t 列就是 net_tick/30 —— 两条轴一致，直接用，不加减
+    // `net_tick_offset`（那个偏移只用来把回放 tick 换算成 net_tick）。
+    // 旧算法 `t_end − duration_s` 把录像结尾的赛后结算尾段（实测约 145 秒）也
+    // 算成了比赛时间，game_t 整体偏早；只有拿不到游戏时钟时才退回旧算法。
+    let clock = &replay.clock.clock;
+    let start_offset = clock
+        .game_start_time_s
+        .or(replay.clock.opendota_start_s.map(|s| s as f64))
+        .or_else(|| replay.clock.duration_s.map(|d| t_end - d as f64));
     match start_offset {
-        Some(off) => eprintln!("开赛点 t={off:.1}s（录像终点 {t_end:.1}s - 总时长）"),
-        None => eprintln!("⚠ 拿不到总时长，econ.csv 的 game_t 列留空"),
+        Some(off) => eprintln!(
+            "开赛点 t={off:.2}s（game_start_time_s={:?}, net_tick_offset={}, game_start_tick={:?}, duration_s={:?}）",
+            clock.game_start_time_s,
+            clock.net_tick_offset,
+            clock.game_start_tick,
+            replay.clock.duration_s
+        ),
+        None => eprintln!("⚠ 拿不到开赛点，econ.csv 的 game_t 列留空"),
+    }
+
+    // 没有 game_time_s 的条目（PICKUP_RUNE 由聊天事件派生，没有时间戳）
+    // 用回放时钟按 tick 补上精确的比赛秒。
+    for r in obs.combat.iter_mut() {
+        if r.g.is_none() {
+            r.g = clock.game_time_at(i64::from(r.tick));
+            // 这类条目原来只有 tick，`t` 落在回放 tick 轴（比引擎时间轴小
+            // net_tick_offset/30 ≈ 19.6 秒）。把 `t` 也统一到引擎时间轴，
+            // 否则同一份文件混两条时间轴，下游按 t 排序/对齐会错开。
+            if let (Some(g), Some(off)) = (r.g, start_offset) {
+                r.t = g + off;
+            }
+        }
     }
 
     eprintln!("hero→pid 映射 {:?}", obs.hero_pid);
@@ -889,25 +1057,27 @@ fn main() -> ExitCode {
 
     match out_dir {
         Some(dir) => {
-            // 视野：gem 的采集器在包末才结算，解析完一次性取出。
-            // 它的方法是 pub(super)，外部只能这样拿。
-            let visibility = obs
-                .collectors
-                .take()
-                .map(|c| c.finish_for_match(&replay).visibility);
-            if let Some(v) = &visibility {
+            // 采集器统一收口：`finish_for_match` 给出视野 + 每人计数器 + 符文/买活/
+            // 选人/眼位事件/选手快照，落到 visibility.csv、meta.json 与 lane.csv。
+            let records = obs.collectors.take().map(|c| c.finish_for_match(&replay));
+            if let Some(rec) = &records {
                 eprintln!(
-                    "视野事件 {} 条（英雄），实体事件 {} 条",
-                    v.hero_events.len(),
-                    v.entity_events.len()
+                    "视野事件 {} 条（英雄），实体事件 {} 条；draft {} / runes {} / buybacks {} / ward_events {} / snapshots {}",
+                    rec.visibility.hero_events.len(),
+                    rec.visibility.entity_events.len(),
+                    rec.draft.len(),
+                    rec.runes.len(),
+                    rec.buybacks.len(),
+                    rec.ward_events.len(),
+                    rec.players.snapshots.len()
                 );
             }
-            if let Err(e) = write_all(&dir, &obs, visibility.as_ref(), start_offset) {
+            if let Err(e) = write_all(&dir, &obs, records.as_ref(), start_offset, &replay) {
                 eprintln!("写入 {} 失败：{e}", dir.display());
                 return ExitCode::FAILURE;
             }
             eprintln!(
-                "已写出 {} 下的 fine/hp/ward/items/econ/combat/visibility",
+                "已写出 {} 下的 fine/hp/ward/items/econ/combat/visibility/meta/lane",
                 dir.display()
             );
         }
@@ -926,8 +1096,9 @@ fn main() -> ExitCode {
 fn write_all(
     dir: &std::path::Path,
     obs: &Tracks,
-    vis: Option<&gem_core::collectors::VisibilityRecords>,
+    records: Option<&MatchCollectorRecords>,
     start_offset: Option<f64>,
+    replay: &Replay,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     if !obs.skip_fine {
@@ -950,12 +1121,365 @@ fn write_all(
     let mut f = BufWriter::new(std::fs::File::create(dir.join("combat.jsonl"))?);
     write_combat(&mut f, obs);
     f.flush()?;
-    if let Some(v) = vis {
+    if let Some(rec) = records {
         let mut f = BufWriter::new(std::fs::File::create(dir.join("visibility.csv"))?);
-        write_visibility(&mut f, v);
+        write_visibility(&mut f, &rec.visibility, obs.net_offset);
+        f.flush()?;
+        let mut f = BufWriter::new(std::fs::File::create(dir.join("lane.csv"))?);
+        write_lane(&mut f, rec);
+        f.flush()?;
+        let mut f = BufWriter::new(std::fs::File::create(dir.join("meta.json"))?);
+        write_meta(&mut f, obs, rec, replay, start_offset);
         f.flush()?;
     }
     Ok(())
+}
+
+/// `lane.csv`：`t,pid,x,y` —— 每人每秒一个地图格子（OpenDota 的 lane_pos 原料）。
+///
+/// 只采比赛前 10 分钟（gem 的 `LANE_WINDOW_S = 600`），格子编号用
+/// `LaneSample::cell()`（OpenDota 的 128 网格，含它那套 round 规则），
+/// 分析层据此复算 `lane` / `lane_role` / `is_roaming`。
+fn write_lane(w: &mut impl Write, rec: &MatchCollectorRecords) {
+    let _ = writeln!(w, "t,pid,x,y");
+    for s in &rec.players.lane_samples {
+        let (cx, cy) = s.cell();
+        let _ = writeln!(w, "{},{},{},{}", s.game_time_s, s.player_id, cx, cy);
+    }
+}
+
+/// 可选数值的 JSON 文本：`None` / 非有限值写 `null`。
+fn jnum(v: Option<f64>, digits: usize) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{:.*}", digits, x),
+        _ => "null".to_owned(),
+    }
+}
+
+fn jint<T: std::fmt::Display>(v: Option<T>) -> String {
+    match v {
+        Some(x) => x.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+/// `meta.json`：现有产物放不下的那批「整场/整人」数据，全部原样导出，不做取舍。
+///
+/// 段说明：
+/// - `clock`：游戏时钟（开赛点、总时长、暂停区间），分析层做时间轴换算用；
+/// - `players[pid]`：PlayerResource 终局计数器（参团率、首杀、堆野、神符、插眼）
+///   + 战斗日志累计（控制时长、英雄伤害/治疗/阵亡数）；
+/// - `draft`：选人/禁用事件（CDOTAGamerulesProxy 的 Selected/Banned 变化）；
+/// - `runes`：符文生成与去向（实体 + 聊天事件配对）；
+/// - `buybacks`：买活花费（`m_iGoldSpentOnBuybacks` 跳变）；
+/// - `ward_events`：眼位放置与离场（含被谁排掉、自然到期）；
+/// - `chat`：文字聊天；`chat_events`：聊天轮盘/信号等结构化聊天事件（含符文拾取）；
+/// - `meta_players`：赛后元数据（`CDotaMatchMetadata`）里的技能加点顺序、
+///   服务端控制时长、插眼数、升级时间点；
+/// - `pauses`：暂停区间（回放 tick）。
+fn write_meta(
+    w: &mut impl Write,
+    obs: &Tracks,
+    rec: &MatchCollectorRecords,
+    replay: &Replay,
+    start_offset: Option<f64>,
+) {
+    let clock = &replay.clock.clock;
+
+    // 每人最后一条玩家快照里的累计量（快照按 tick 递增，直接取最大 tick 那条）。
+    let mut tot_stuns = [0.0f64; 10];
+    let mut tot_dmg = [0i64; 10];
+    let mut tot_heal = [0i64; 10];
+    let mut tot_deaths = [0i64; 10];
+    let mut snap_tick = [0u32; 10];
+    for s in &rec.players.snapshots {
+        if s.player_id < 10 && s.tick >= snap_tick[s.player_id] {
+            snap_tick[s.player_id] = s.tick;
+            tot_stuns[s.player_id] = s.total_stuns;
+            tot_dmg[s.player_id] = s.total_hero_damage;
+            tot_heal[s.player_id] = s.total_hero_healing;
+            tot_deaths[s.player_id] = s.total_deaths;
+        }
+    }
+
+    // APM 口径（odota/core computeMatchData）：floor(指令总数 / (时长 + 赛前时长) × 60)，
+    // 赛前时长取赛后总结 CMsgDotaMatch.pre_game_duration（选人/加载期也有指令）。
+    let pre_game: Option<u32> = replay
+        .messages
+        .match_details
+        .as_ref()
+        .and_then(|d| d.decoded.pre_game_duration);
+    let duration_s = replay.clock.duration_s;
+
+    let players: Vec<String> = (0..10)
+        .map(|pid| {
+            let st = &rec.interval_players[pid];
+            let acts = &obs.actions[pid];
+            let act_sum: u32 = acts.values().sum();
+            let apm = match duration_s {
+                Some(d) if d > 0 => {
+                    let total = d as f64 + f64::from(pre_game.unwrap_or(0));
+                    Some(((f64::from(act_sum) / total) * 60.0).floor() as i64)
+                }
+                _ => None,
+            };
+            let mut orders: Vec<i32> = acts.keys().copied().collect();
+            orders.sort_unstable();
+            let acts_json: Vec<String> = orders
+                .iter()
+                .map(|k| format!("\"{k}\":{}", acts[k]))
+                .collect();
+            format!(
+                "{{\"pid\":{pid},\"teamfight_participation\":{:.8},\"firstblood_claimed\":{},\"camps_stacked\":{},\"creeps_stacked\":{},\"obs_placed\":{},\"sen_placed\":{},\"rune_pickups\":{},\"tower_kills\":{},\"stuns_log\":{:.3},\"total_hero_damage\":{},\"total_hero_healing\":{},\"total_deaths\":{},\"snap_tick\":{},\"actions_per_min\":{},\"actions\":{{{}}}}}",
+                st.teamfight_participation,
+                st.firstblood_claimed,
+                st.camps_stacked,
+                st.creeps_stacked,
+                st.obs_placed,
+                st.sen_placed,
+                st.rune_pickups,
+                st.tower_kills,
+                tot_stuns[pid],
+                tot_dmg[pid],
+                tot_heal[pid],
+                tot_deaths[pid],
+                snap_tick[pid],
+                jint(apm),
+                acts_json.join(","),
+            )
+        })
+        .collect();
+
+    let team_slots: Vec<String> = rec
+        .interval_team_slots
+        .iter()
+        .map(|(t, s, p)| format!("[{t},{s},{p}]"))
+        .collect();
+
+    let draft: Vec<String> = rec
+        .draft
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"tick\":{},\"slot_index\":{},\"hero_id\":{},\"hero_name\":\"{}\",\"is_pick\":{},\"team\":{}}}",
+                d.tick,
+                d.slot_index,
+                d.hero_id,
+                esc(&d.hero_name),
+                d.is_pick,
+                d.team
+            )
+        })
+        .collect();
+
+    let runes: Vec<String> = rec
+        .runes
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"spawn_tick\":{},\"rune_type\":{},\"x\":{},\"y\":{},\"end_tick\":{},\"outcome\":\"{}\",\"player_id\":{},\"used_tick\":{}}}",
+                r.spawn_tick,
+                r.rune_type,
+                jnum(r.x, 1),
+                jnum(r.y, 1),
+                jint(r.end_tick),
+                r.outcome.as_str(),
+                jint(r.player_id),
+                jint(r.used_tick),
+            )
+        })
+        .collect();
+
+    let buybacks: Vec<String> = rec
+        .buybacks
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"tick\":{},\"team\":{},\"team_slot\":{},\"cost\":{},\"reliable_gold\":{},\"unreliable_gold\":{}}}",
+                b.tick,
+                b.team,
+                b.team_slot,
+                b.cost,
+                jint(b.reliable_gold),
+                jint(b.unreliable_gold),
+            )
+        })
+        .collect();
+
+    let ward_events: Vec<String> = rec
+        .ward_events
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"tick\":{},\"player_id\":{},\"placer\":\"{}\",\"type\":\"{}\",\"team\":{},\"x\":{},\"y\":{},\"expires_tick\":{},\"killed_tick\":{},\"killer\":\"{}\",\"left_attacker\":\"{}\",\"left_player_id\":{}}}",
+                e.tick,
+                e.player_id,
+                esc(&e.placer),
+                e.ward_type.as_str(),
+                e.team,
+                jnum(e.x, 1),
+                jnum(e.y, 1),
+                jint(e.expires_tick),
+                jint(e.killed_tick),
+                esc(&e.killer),
+                esc(e.left_attacker.as_deref().unwrap_or("")),
+                jint(e.left_player_id),
+            )
+        })
+        .collect();
+
+    let chat: Vec<String> = replay
+        .messages
+        .chat
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"tick\":{},\"player_slot\":{},\"channel\":\"{}\",\"text\":\"{}\"}}",
+                c.tick,
+                c.player_slot,
+                esc(&c.channel),
+                esc(&c.text)
+            )
+        })
+        .collect();
+
+    let chat_events: Vec<String> = replay
+        .messages
+        .chat_events
+        .iter()
+        .map(|e| {
+            let m = &e.message.decoded;
+            format!(
+                "{{\"tick\":{},\"raw_s\":{},\"type\":{},\"value\":{},\"p1\":{},\"p2\":{},\"p3\":{},\"p4\":{},\"p5\":{}}}",
+                e.tick,
+                jint(e.tick_start_raw_s),
+                m.r#type() as i32,
+                m.value(),
+                m.playerid_1(),
+                m.playerid_2(),
+                m.playerid_3(),
+                m.playerid_4(),
+                m.playerid_5(),
+            )
+        })
+        .collect();
+
+    // 赛后元数据（`CDotaMatchMetadata`）：技能加点、服务端控制时长、插眼数、升级时间。
+    // player_slot 的编码与 OpenDota 一致：天辉 0-4、夜魇 128-132。
+    let mut meta_players: Vec<String> = Vec::new();
+    if let Some(file) = replay.messages.match_metadata.as_ref() {
+        if let Some(md) = file.decoded.metadata.as_ref() {
+            for team in &md.teams {
+                for p in &team.players {
+                    let Some(slot) = p.player_slot else { continue };
+                    let pid = match slot {
+                        0..=4 => slot as usize,
+                        128..=132 => 5 + (slot - 128) as usize,
+                        _ => continue,
+                    };
+                    let ups: Vec<String> =
+                        p.ability_upgrades.iter().map(|v| v.to_string()).collect();
+                    let lv: Vec<String> = p.level_up_times.iter().map(|v| v.to_string()).collect();
+                    meta_players.push(format!(
+                        "{{\"pid\":{pid},\"player_slot\":{slot},\"ability_upgrades\":[{}],\"stun_duration\":{},\"observer_wards_placed\":{},\"sentry_wards_placed\":{},\"camps_stacked\":{},\"wards_dewarded\":{},\"level_up_times\":[{}]}}",
+                        ups.join(","),
+                        jnum(p.stun_duration.map(f64::from), 4),
+                        jint(p.observer_wards_placed),
+                        jint(p.sentry_wards_placed),
+                        jint(p.camps_stacked),
+                        jint(p.wards_dewarded),
+                        lv.join(","),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 聊天轮盘（`CDOTAUserMsg_ChatWheel`）：OpenDota 的 chat 条目 type="chatwheel"，
+    // key 是 chat_message_id、slot 是 player_id（0-9）。gem 没解这条消息。
+    let chat_wheels: Vec<String> = obs
+        .chat_wheels
+        .iter()
+        .map(|(tick, raw_s, pid, key)| {
+            format!(
+                "{{\"tick\":{tick},\"raw_s\":{},\"pid\":{pid},\"key\":{key}}}",
+                jint(*raw_s)
+            )
+        })
+        .collect();
+
+    let pauses: Vec<String> = clock
+        .pauses
+        .iter()
+        .map(|p| format!("[{},{}]", p.start_tick, jint(p.end_tick)))
+        .collect();
+
+    // 赛后总结（`CMsgDotaMatch`）：picks_bans 就是 OpenDota 同名字段的来源。
+    // gem 的 draft 采集器读的是 GameRules 的 Selected/Banned 槽位，本局（Turbo）
+    // 只看到 ban 槽位的初始值，不是真正的选人顺序；两者都导出，别混。
+    let mut picks_bans: Vec<String> = Vec::new();
+    if let Some(details) = replay.messages.match_details.as_ref() {
+        for (order, pb) in details.decoded.picks_bans.iter().enumerate() {
+            picks_bans.push(format!(
+                "{{\"order\":{order},\"is_pick\":{},\"team\":{},\"hero_id\":{}}}",
+                pb.is_pick.unwrap_or(false),
+                jint(pb.team),
+                jint(pb.hero_id),
+            ));
+        }
+    }
+
+    // 出门装（开局装备栏里读到的初始物品）：OpenDota 的 purchase_log 把它们
+    // 记在开赛前（本场约 −59 秒），而 combat log 里没有这些 PURCHASE 事件。
+    let starting_items: Vec<String> = rec
+        .players
+        .starting_items
+        .iter()
+        .map(|s| {
+            format!(
+                "{{\"tick\":{},\"game_time_s\":{},\"npc\":\"{}\",\"item\":\"{}\",\"pid\":{}}}",
+                s.tick,
+                jint(s.game_time_s),
+                esc(&s.npc_name),
+                esc(&s.item_name),
+                jint(s.target_player_id),
+            )
+        })
+        .collect();
+
+    let last_tick = obs.tick_seen.iter().copied().max().unwrap_or(replay.tick);
+    let clock_json = format!(
+        "{{\"duration_s\":{},\"game_time_s\":{},\"opendota_start_s\":{},\"combat_log_start_s\":{},\"combat_log_time_s\":{},\"game_start_time_s\":{},\"net_tick_offset\":{},\"game_start_tick\":{},\"start_offset\":{},\"last_tick\":{},\"post_game_tick\":{},\"pre_game_duration\":{}}}",
+        jint(replay.clock.duration_s),
+        jint(replay.clock.game_time_s),
+        jint(replay.clock.opendota_start_s),
+        jint(replay.clock.combat_log_start_s),
+        jint(replay.clock.combat_log_time_s),
+        jnum(clock.game_start_time_s, 2),
+        clock.net_tick_offset,
+        jint(clock.game_start_tick),
+        jnum(start_offset, 2),
+        last_tick,
+        jint(replay.messages.post_game_tick),
+        jint(pre_game),
+    );
+
+    let _ = writeln!(w, "{{");
+    let _ = writeln!(w, "\"clock\":{clock_json},");
+    let _ = writeln!(w, "\"team_slots\":[{}],", team_slots.join(","));
+    let _ = writeln!(w, "\"players\":[{}],", players.join(","));
+    let _ = writeln!(w, "\"draft\":[{}],", draft.join(","));
+    let _ = writeln!(w, "\"runes\":[{}],", runes.join(","));
+    let _ = writeln!(w, "\"buybacks\":[{}],", buybacks.join(","));
+    let _ = writeln!(w, "\"ward_events\":[{}],", ward_events.join(","));
+    let _ = writeln!(w, "\"chat\":[{}],", chat.join(","));
+    let _ = writeln!(w, "\"chat_events\":[{}],", chat_events.join(","));
+    let _ = writeln!(w, "\"chat_wheels\":[{}],", chat_wheels.join(","));
+    let _ = writeln!(w, "\"meta_players\":[{}],", meta_players.join(","));
+    let _ = writeln!(w, "\"picks_bans\":[{}],", picks_bans.join(","));
+    let _ = writeln!(w, "\"starting_items\":[{}],", starting_items.join(","));
+    let _ = writeln!(w, "\"pauses\":[{}]", pauses.join(","));
+    let _ = writeln!(w, "}}");
 }
 
 /// `t,tick,pid,name,hp,maxHp,mp,maxMp,lvl,alive,x,y` —— 与 Java Fine 同格式。
@@ -966,11 +1490,13 @@ fn write_fine(w: &mut impl Write, obs: &Tracks) {
         let full = format!("CDOTA_Unit_Hero_{short}");
         // alive 翻转：m_lifeState 0 = 存活，前端判据是 alive == 1。
         let alive = if r.life == 0 { 1 } else { 0 };
+        // t 与 tick 都换算到 net tick（引擎）轴，与 hp.csv / combat 同轴。
+        let tick = i64::from(r.tick) + obs.net_offset;
         let _ = writeln!(
             w,
             "{:.2},{},{},{},{},{},{:.0},{:.0},{},{},{:.1},{:.1}",
-            f64::from(r.tick) / TICKS_PER_SECOND,
-            r.tick,
+            tick as f64 / TICKS_PER_SECOND,
+            tick,
             r.handle,
             full,
             r.hp,
@@ -1113,13 +1639,17 @@ fn esc(s: &str) -> String {
 /// 状态（`visible` / `hidden` / `unknown`）。**要判断「他有没有被敌方看见」，
 /// 必须按他的队伍取对面那一列**：天辉英雄看 `dire`，夜魇英雄看 `radiant`。
 /// 导出端不做这个换算 —— 换算写死了，遇到非 10 人局或换边就全反。
-fn write_visibility(w: &mut impl Write, v: &gem_core::collectors::VisibilityRecords) {
+fn write_visibility(
+    w: &mut impl Write,
+    v: &gem_core::collectors::VisibilityRecords,
+    offset: i64,
+) {
     let _ = writeln!(w, "t,player_id,hero,entity_index,entity_serial,radiant,dire");
     for e in &v.hero_events {
         let _ = writeln!(
             w,
             "{:.2},{},{},{},{},{},{}",
-            f64::from(e.tick) / TICKS_PER_SECOND,
+            (i64::from(e.tick) + offset) as f64 / TICKS_PER_SECOND,
             e.player_id,
             &*e.hero_name,
             e.entity_index,
@@ -1133,9 +1663,53 @@ fn write_visibility(w: &mut impl Write, v: &gem_core::collectors::VisibilityReco
 /// 与 Dump.class 的 combat.jsonl 同字段。只写下游真正读的那几个，少写少错。
 fn write_combat(w: &mut impl Write, obs: &Tracks) {
     for r in &obs.combat {
+        // 坐标只在两个字段都拿到时才写（Dump.java 的 ABILITY/DAMAGE 事件带顶层 x/y，
+        // 下游 dota_fight_html._combat_event_location 读它；缺了就不写，别写 0）。
+        let mut extra = String::new();
+        if let (Some(x), Some(y)) = (r.x, r.y) {
+            extra.push_str(&format!(",\"x\":{:.1},\"y\":{:.1}", x, y));
+        }
+        // 第二批新增键：老解析器不认识就跳过，不影响它读前面的老字段。
+        // tick/g 是时间轴的两种口径（回放 tick 与比赛秒）；ai/ti 是逐事件幻象标志；
+        // stun 只写非零；gr/xr 只在 GOLD/XP 事件写（0 也是有效原因码）；
+        // rt 只在符文事件写；vn 只在 PURCHASE 写；dt 只在有伤害类型时写；al 只写非零。
+        extra.push_str(&format!(",\"tick\":{}", r.tick));
+        if let Some(g) = r.g {
+            extra.push_str(&format!(",\"g\":{g:.2}"));
+        }
+        if r.ai {
+            extra.push_str(",\"ai\":true");
+        }
+        if r.ti {
+            extra.push_str(",\"ti\":true");
+        }
+        if r.stun > 0.0 {
+            extra.push_str(&format!(",\"stun\":{:.2}", r.stun));
+        }
+        if r.wl {
+            extra.push_str(",\"wl\":true");
+        }
+        if let Some(v) = r.gr {
+            extra.push_str(&format!(",\"gr\":{v}"));
+        }
+        if let Some(v) = r.xr {
+            extra.push_str(&format!(",\"xr\":{v}"));
+        }
+        if let Some(v) = r.rt {
+            extra.push_str(&format!(",\"rt\":{v}"));
+        }
+        if !r.vn.is_empty() {
+            extra.push_str(&format!(",\"vn\":\"{}\"", esc(&r.vn)));
+        }
+        if !r.dt.is_empty() {
+            extra.push_str(&format!(",\"dt\":\"{}\"", r.dt));
+        }
+        if r.al > 0 {
+            extra.push_str(&format!(",\"al\":{}", r.al));
+        }
         let _ = writeln!(
             w,
-            "{{\"t\":{:.2},\"type\":\"{}\",\"atk\":\"{}\",\"tgt\":\"{}\",\"inf\":\"{}\",\"val\":{},\"at\":{},\"tt\":{},\"mdur\":{:.1},\"src\":\"{}\"}}",
+            "{{\"t\":{:.2},\"type\":\"{}\",\"atk\":\"{}\",\"tgt\":\"{}\",\"inf\":\"{}\",\"val\":{},\"at\":{},\"tt\":{},\"mdur\":{:.1},\"src\":\"{}\"{}}}",
             r.t,
             r.ty,
             esc(&r.atk),
@@ -1145,7 +1719,8 @@ fn write_combat(w: &mut impl Write, obs: &Tracks) {
             r.at,
             r.tt,
             r.mdur,
-            esc(&r.src)
+            esc(&r.src),
+            extra
         );
     }
 }

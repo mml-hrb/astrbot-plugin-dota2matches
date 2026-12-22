@@ -19,6 +19,7 @@ name = "dota-tracks"
 version = "0.1.0"
 dependencies = [
  "gem-core",
+ "prost",
 ]
 
 [[package]]

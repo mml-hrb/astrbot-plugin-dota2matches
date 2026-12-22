@@ -80,7 +80,7 @@ LANE_ROLES: dict[int, str] = {
 #: STRATZ 的 ``position`` 枚举 → 中文「几号位」。
 #:
 #: 只作**第二顺位**使用：号位的主口径是 :func:`infer_positions`（分路 +
-#: 第 10 分钟补刀），因为两个数据源给的号位都是推算出来的，实测会错。
+#: 补刀：普通模式第 10 分钟、加速模式第 5 分钟），因为两个数据源给的号位都是推算出来的，实测会错。
 #:
 #: ⚠️ **不要再用 OpenDota 的 ``position_est`` 当号位**。它是按经济/补刀倒推的
 #: 估算，加速模式下「辅助经济高于大哥」是常态，直接判反。实测 match
@@ -101,6 +101,21 @@ POSITION_TEXT: dict[str, str] = {
 #: 号位推断用的补刀采样点（第几分钟）。选 10 分钟是因为此时对线期刚结束、
 #: 双人路还没拆开，同一条路上谁在吃线一眼能看出来。
 POSITION_LH_MINUTE = 10
+
+#: 加速模式（Turbo，game_mode=23）的补刀采样点：对线期约为常规局一半，取第 5 分钟。
+POSITION_LH_MINUTE_TURBO = 5
+
+#: OpenDota / STRATZ 的游戏模式编号：23 = Turbo（加速模式）。
+GAME_MODE_TURBO = 23
+
+
+def position_lh_minute(match: dict) -> int:
+    """号位补刀采样点：加速模式取第 5 分钟，其余（普通匹配等）取第 10 分钟。"""
+    try:
+        mode = int(match.get("game_mode"))
+    except (TypeError, ValueError):
+        mode = None
+    return POSITION_LH_MINUTE_TURBO if mode == GAME_MODE_TURBO else POSITION_LH_MINUTE
 
 #: 1~5 号位的中文短名（推断结果用，不带分路暗示）。
 POSITION_NAMES: dict[int, str] = {
@@ -400,6 +415,7 @@ class ItemIndex:
     def __init__(self, items: dict[str, dict] | None = None) -> None:
         self._by_key: dict[str, dict] = {}
         self._by_id: dict[int, dict] = {}
+        self._key_by_id: dict[int, str] = {}
         for key, value in (items or {}).items():
             if not isinstance(value, dict):
                 continue
@@ -408,6 +424,14 @@ class ItemIndex:
             if item_id is None:
                 continue
             self._by_id[item_id] = value
+            self._key_by_id[item_id] = str(key)
+
+    def key_of_id(self, value: Any) -> str | None:
+        """道具数字 ID → 道具 key（如 ``blink``）；常量表里没有就返回 None。"""
+        item_id = _as_int(value)
+        if item_id is None or item_id <= 0:
+            return None
+        return self._key_by_id.get(item_id)
 
     def get(self, value: Any) -> dict | None:
         """按 key 或数字 ID 查询道具信息。"""
@@ -1748,6 +1772,40 @@ def summarize_player_curve(player: dict, step: int = 3) -> list[str]:
     return rows
 
 
+def apply_dem_purchases(players: list[dict], item_index: ItemIndex) -> None:
+    """把本地 DEM 的原始购买事件（``_dem_purchases``：``{time, id}``）翻成
+    OpenDota 形状的 ``purchase_log``（``{time, key}``），并补买眼数量。
+
+    为什么要等渲染层来做：PURCHASE 事件的 ``val`` 是物品引擎数字 ID，翻译成
+    ``blink`` 这类 key 需要 OpenDota 物品常量表（``ItemIndex``）；常量表为空
+    （拉取失败）时保持 ``purchase_log`` 缺失，让缺口清单照实报，不写裸数字。
+    """
+    for player in players:
+        if not isinstance(player, dict) or player.get("purchase_log") is not None:
+            continue
+        raw = player.get("_dem_purchases")
+        if not isinstance(raw, list):
+            continue
+        log: list[dict[str, Any]] = []
+        for row in raw:
+            if not isinstance(row, dict):
+                continue
+            key = item_index.key_of_id(row.get("id"))
+            when = _as_int(row.get("time"))
+            if key and when is not None:
+                log.append({"time": when, "key": key})
+        if not log:
+            continue
+        log.sort(key=lambda e: e["time"])
+        player["purchase_log"] = log
+        for field, item_key in (
+            ("purchase_ward_observer", "ward_observer"),
+            ("purchase_ward_sentry", "ward_sentry"),
+        ):
+            if player.get(field) is None:
+                player[field] = sum(1 for row in log if row["key"] == item_key)
+
+
 def dead_time_text(player: dict) -> str:
     """由 ``life_state`` 推算「阵亡 + 复活等待」时长（占比赛时长比例）。"""
     states = player.get("life_state")
@@ -2659,26 +2717,30 @@ def lane_efficiency_text(player: dict) -> str:
 
 
 def last_hits_at(player: dict, minute: int = POSITION_LH_MINUTE) -> int | None:
-    """第 N 分钟的累计补刀（OpenDota ``lh_t`` 曲线）。
+    """第 N 分钟的累计补刀（OpenDota ``lh_t``，缺失时回退 DEM 的 ``dem_lh_t``）。
 
-    ``lh_t`` 是**逐分钟累计值**，索引即分钟（``lh_t[10]`` = 第 10 分钟结束时
-    的补刀数）。只有解析过的对局才有这个数组；未解析局返回 ``None`` ——
-    这时宁可不判号位，也不要编一个。
+    两条曲线都是**逐分钟累计值**，索引即分钟（``lh_t[10]`` = 第 10 分钟结束时
+    的补刀数）。未解析局 OpenDota 不给 ``lh_t``，但本地 DEM 的 econ.csv 会挂
+    ``dem_lh_t``（见 :func:`dota_econ.attach_econ`）；两者都没有才返回 ``None``
+    —— 这时宁可不判号位，也不要编一个。
     """
-    curve = player.get("lh_t")
-    if not isinstance(curve, list) or not curve:
-        return None
-    index = minute if minute < len(curve) else len(curve) - 1
-    value = curve[index]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return int(value)
+    for key in ("lh_t", "dem_lh_t"):
+        curve = player.get(key)
+        if not isinstance(curve, list) or not curve:
+            continue
+        index = minute if minute < len(curve) else len(curve) - 1
+        value = curve[index]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        return int(value)
+    return None
 
 
-def infer_positions(players: list[dict]) -> None:
-    """按「分路 + 第 10 分钟补刀」推断 1~5 号位，就地写 ``_pos`` / ``_lh10``。
+def infer_positions(players: list[dict], minute: int = POSITION_LH_MINUTE) -> None:
+    """按「分路 + 补刀」推断 1~5 号位，就地写 ``_pos`` / ``_lh10`` / ``_lh_minute``。
 
     口径（用户定，2026-11-04）：**分路决定候选，补刀决定核心/辅助**。
+    补刀采样点按模式取（用户定，2026-12-21）：普通匹配第 10 分钟、加速模式第 5 分钟。
 
     * 中路（``lane_role=2``）→ 2 号位；
     * 优势路（``lane_role=1``）里补刀多的 → 1 号位，其余 → 5 号位；
@@ -2705,7 +2767,8 @@ def infer_positions(players: list[dict]) -> None:
     # 先清一遍，避免上一次渲染的残留（player dict 可能被复用）
     for player in players:
         player["_pos"] = None
-        player["_lh10"] = last_hits_at(player)
+        player["_lh_minute"] = minute
+        player["_lh10"] = last_hits_at(player, minute)
 
     by_side: dict[int, list[dict]] = {0: [], 1: []}
     groups: dict[tuple[int, int], list[dict]] = {}
@@ -2726,7 +2789,7 @@ def infer_positions(players: list[dict]) -> None:
         return (lh is None, -(lh or 0), bool(player.get("is_roaming")))
 
     def _team_peak(side: int, exclude: dict | None = None) -> int | None:
-        """同队最高的 10 分钟补刀（排除自己，避免「自己跟自己比」恒成立）。"""
+        """同队最高的采样点补刀（排除自己，避免「自己跟自己比」恒成立）。"""
         values: list[int] = []
         for teammate in by_side[side]:
             if teammate is exclude:
@@ -2777,7 +2840,8 @@ def infer_positions(players: list[dict]) -> None:
 def _lane_text(player: dict) -> str:
     """位置描述：**号位在前、分路在后，两者分开写，不互相换算**。
 
-    号位优先用 :func:`infer_positions` 写进来的 ``_pos``（分路 + 10 分钟补刀），
+    号位优先用 :func:`infer_positions` 写进来的 ``_pos``（分路 + 补刀，采样点按模式：
+    普通 10 分钟 / 加速 5 分钟），
     其次才是数据源直给的 ``position`` 枚举。取不到就明说「号位未知」，
     **绝不再拿 ``position_est`` 顶** —— 那正是「五号位力丸被写成三号位」的源头。
     """
@@ -2785,7 +2849,8 @@ def _lane_text(player: dict) -> str:
     pos = _as_int(player.get("_pos"))
     if pos in POSITION_NAMES:
         lh10 = player.get("_lh10")
-        suffix = f"（10分钟补刀 {lh10}）" if lh10 is not None else ""
+        lh_minute = _as_int(player.get("_lh_minute")) or POSITION_LH_MINUTE
+        suffix = f"（{lh_minute}分钟补刀 {lh10}）" if lh10 is not None else ""
         parts.append(POSITION_NAMES[pos] + suffix)
     else:
         raw = str(player.get("position") or "").upper()
@@ -2798,7 +2863,14 @@ def _lane_text(player: dict) -> str:
         parts.append("分路 " + LANE_ROLES.get(int(role), f"位置{role}"))
     lane = player.get("lane")
     if lane:
-        parts.append(f"lane={lane}")
+        # OpenDota 的 ``lane`` 是地图路：1=下路、2=中路、3=上路（与 lane_role
+        # 的「优势路/劣势路」是两套编号，夜魇侧正好相反）。
+        try:
+            lane_no = int(lane)
+        except (TypeError, ValueError):
+            lane_no = None
+        lane_name = {1: "下路", 2: "中路", 3: "上路"}.get(lane_no)
+        parts.append(f"地图路 {lane_name}" if lane_name else f"lane={lane}")
     if player.get("is_roaming"):
         parts.append("游走")
     return " ".join(parts) or "未识别"
@@ -2896,10 +2968,13 @@ def build_match_data_text(
     item_index = ItemIndex(items)
     ability_map = ability_names if ability_names is not None else abilities
     players = [p for p in (match.get("players") or []) if isinstance(p, dict)]
+    apply_dem_purchases(players, item_index)
 
     # 号位必须在渲染前统一算一次：推断要跨十个人比较同路补刀，
     # 单个 player dict 自己是看不出「这条路上谁补刀多」的。
-    infer_positions(players)
+    # 采样点按模式取：普通匹配第 10 分钟、加速模式第 5 分钟。
+    lh_minute = position_lh_minute(match)
+    infer_positions(players, lh_minute)
 
     radiant = [p for p in players if is_radiant(p.get("player_slot"))]
     dire = [p for p in players if not is_radiant(p.get("player_slot"))]
@@ -3085,7 +3160,8 @@ def build_match_data_text(
     lines.append("")
     lines.append("=== 号位与分路 ===")
     lines.append(
-        "口径: 号位按「分路 + 第 10 分钟补刀」推断 —— 同一条路上补刀多的"
+        f"口径: 号位按「分路 + 第 {lh_minute} 分钟补刀」推断（普通匹配取第 10 分钟、"
+        "加速模式取第 5 分钟）—— 同一条路上补刀多的"
         "是核心（优势路=1号位 / 劣势路=3号位），补刀少的是辅助"
         "（优势路=5号位 / 劣势路=4号位），中路=2号位。"
         "**分路不等于号位**：一条优势路上同时站着 1 号和 5 号，"
@@ -3212,7 +3288,7 @@ def build_match_data_text(
     elif dem_facts:
         lines.append(
             "本地 DEM 经济数据已提供；其他来源字段只在上文实际出现时引用，"
-            "不得把未提供的团战、出装、视野、加点或关键事件当作零贡献。"
+            "不得把上文没有给出的项当作零贡献。"
         )
         if gaps:
             lines.append('其他数据缺少：' + '、'.join(gaps) + '。')
@@ -3371,7 +3447,40 @@ def parsed_gaps(match: dict) -> list[str]:
                 and p.get("lh_t") and p.get("dn_t") for p in players)
     )
     if has_dem_curve:
-        return []
+        # 本地 DEM 路径不再直接返回空：经济曲线虽然齐了，但技能加点 / 控制时长 /
+        # 参团率 / 神符 / 堆野 / 聊天 / BP 这些现有产物给不了，照实列出来。
+        # 每一项都按「字段有没有真的挂上」判断，不按固定清单写死。
+        def _has(check: Any) -> bool:
+            return any(check(p) for p in players)
+
+        dem_gaps: list[str] = []
+        if not _has(lambda p: p.get("ability_upgrades_arr")):
+            dem_gaps.append("技能加点")
+        if not _has(lambda p: p.get("stuns") is not None):
+            dem_gaps.append("控制时长")
+        if not _has(lambda p: p.get("teamfight_participation") is not None):
+            dem_gaps.append("参团率")
+        if not _has(lambda p: p.get("actions_per_min") is not None):
+            dem_gaps.append("操作频率(APM)")
+        if not _has(lambda p: isinstance(p.get("xp_reasons"), dict) and p.get("xp_reasons")):
+            dem_gaps.append("经验来源分解")
+        if not _has(lambda p: p.get("rune_pickups") is not None):
+            dem_gaps.append("神符拾取")
+        if not _has(lambda p: p.get("camps_stacked") is not None):
+            dem_gaps.append("堆野")
+        if not _has(lambda p: p.get("obs_left_log") or p.get("sen_left_log")):
+            dem_gaps.append("眼位被清除明细")
+        if not _has(lambda p: p.get("purchase_log")):
+            dem_gaps.append("装备购买时间线")
+        if not _has(lambda p: p.get("is_roaming") is not None):
+            dem_gaps.append("游走判定")
+        if not _has(lambda p: p.get("party_size") is not None):
+            dem_gaps.append("组队人数")
+        if not match.get("picks_bans"):
+            dem_gaps.append("BP 顺序")
+        if not match.get("chat"):
+            dem_gaps.append("对局内聊天")
+        return dem_gaps
     if not any(p.get("gold_t") for p in players):
         gaps.append("逐分钟经济曲线")
     if not match.get("teamfights"):
@@ -3416,7 +3525,10 @@ def parsed_state(match: dict) -> tuple[bool, str]:
         and p.get("lh_t") and p.get("dn_t") for p in players
     )
     if has_dem_curve:
-        return True, f"已解析（本地 DEM：{len(players)} 人经济与发育曲线，至第 {dem['minutes']} 分钟）"
+        return True, (
+            f"已解析（本地 DEM：{len(players)} 人经济与发育曲线，至第 {dem['minutes']} 分钟；"
+            "其余缺项见缺口清单）"
+        )
     has_player_curve = any(p.get("gold_t") for p in players)
     has_teamfights = bool(match.get("teamfights"))
     has_objectives = bool(match.get("objectives"))
