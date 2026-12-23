@@ -175,7 +175,7 @@ MAX_TOOL_FAILURES = 2
 MIN_MATCH_ID = 1_000_000_000
 
 #: 慢工具的 ``kind``（对应 :attr:`ToolContext.trigger_async` 的第一个参数）。
-ASYNC_KINDS: tuple[str, ...] = ("match_detail", "parse", "teamfight")
+ASYNC_KINDS: tuple[str, ...] = ("match_detail", "parse", "teamfight", "clip")
 
 
 @dataclass
@@ -717,6 +717,50 @@ def build_tool_specs(*, include_write: bool = True) -> list[dict]:
             },
             ["match_id", "fight_index"],
         ),
+        _spec(
+            "make_highlight_reel",
+            "给**某一场**比赛生成「高光集锦」录制包（zip）：按数据挑出焦点玩家击杀、多杀、"
+            "精彩团战、极限逃生、残血反杀、救人这些片段，写成一包文件 —— 任务文件（.clip.json）"
+            "+ 一键录制脚本（START.cmd / capture.py）+ 说明（runbook.md）。"
+            "用户拿到 zip 后在**他自己那台装有 Dota 2 的 Windows 电脑**上解压、双击 START.cmd，"
+            "脚本会自动开 Dota 2 离线回放、逐段录、拼成 mp4 —— 插件这边只生成任务包，不代录。"
+            "这是后台任务：只**发起**并立刻返回受理回执，zip 和用法说明稍后由插件直接发到本会话。"
+            "**什么时候用**：用户明确要「集锦 / 高光集锦 / 精彩片段做成视频 / 把击杀剪出来」时；"
+            "只要复盘报告 / 战报文字时不要用它（那是 query_match_detail）。"
+            "不传 focus 就按 MVP 自动挑焦点；用户点名了谁（「以祈求者为主视角」）就填 focus。"
+            "用户对时长 / 段数有要求（「长一点」「两分钟」「剪短点」）就按他说的填 total_seconds / "
+            "clip_seconds / max_clips。",
+            {
+                "match_id": {
+                    "type": "integer",
+                    "description": "要做集锦的比赛 ID（8~10 位数字）。",
+                },
+                "focus": {
+                    "type": "string",
+                    "description": (
+                        "可选：用户**点名**的焦点玩家（昵称 / 32 位账号 ID / **英雄名**）。"
+                        "用户说「以祈求者为主视角」「焦点玩家是某某」时把名字**原样**填进来，"
+                        "不要换人、不要漏；不点名就留空（按 MVP 自动选）。"
+                    ),
+                },
+                "total_seconds": {
+                    "type": "integer",
+                    "description": (
+                        "成片总时长上限（秒），默认 150。用户说「短一点」填 60~90、"
+                        "「两分钟」填 120、「长一点」填 200 左右；范围 15~600。"
+                    ),
+                },
+                "clip_seconds": {
+                    "type": "integer",
+                    "description": "单段最长秒数，默认 25；范围 5~60。",
+                },
+                "max_clips": {
+                    "type": "integer",
+                    "description": "最多剪几段，默认 12；范围 1~30。",
+                },
+            },
+            ["match_id"],
+        ),
         # ---------------- 写操作：只登记，必须用户确认 ----------------
         _spec(
             "manage_binding",
@@ -850,6 +894,7 @@ TOOL_ASYNC_NAMES: tuple[str, ...] = (
     "query_match_detail",
     "request_match_parse",
     "analyze_teamfight",
+    "make_highlight_reel",
 )
 
 #: **写操作**工具：只登记待确认动作，**绝不直接执行**。
@@ -2300,6 +2345,34 @@ async def _tool_analyze_teamfight(args: dict, ctx: ToolContext) -> str:
     return await _async_or_refuse(ctx, "teamfight", params)
 
 
+async def _tool_make_highlight_reel(args: dict, ctx: ToolContext) -> str:
+    """高光集锦录制包（后台任务，``kind="clip"``）。
+
+    只做参数收敛与转达；zip 怎么生成、怎么发、发什么说明全在插件侧
+    （``main._clip_job``）—— 工具层不碰文件系统，也拿不到「回放产物在哪」。
+    """
+    match_id, why = _match_id_arg(args)
+    if match_id is None:
+        return why
+    params: dict = {"match_id": match_id}
+    focus = str(args.get("focus") or "").strip()
+    if focus:
+        params["focus"] = focus
+    if args.get("total_seconds") not in (None, ""):
+        params["max_total_seconds"] = _clamp_int(
+            args.get("total_seconds"), default=150, low=15, high=600
+        )
+    if args.get("clip_seconds") not in (None, ""):
+        params["max_clip_seconds"] = _clamp_int(
+            args.get("clip_seconds"), default=25, low=5, high=60
+        )
+    if args.get("max_clips") not in (None, ""):
+        params["max_clips"] = _clamp_int(
+            args.get("max_clips"), default=12, low=1, high=30
+        )
+    return await _async_or_refuse(ctx, "clip", params)
+
+
 # ---------------------------------------------------------------- 写操作
 
 
@@ -2503,6 +2576,7 @@ _DISPATCH: dict[str, Callable[[dict, ToolContext], Awaitable[str]]] = {
     "query_match_detail": _tool_query_match_detail,
     "request_match_parse": _tool_request_match_parse,
     "analyze_teamfight": _tool_analyze_teamfight,
+    "make_highlight_reel": _tool_make_highlight_reel,
     "manage_binding": _tool_manage_binding,
     "manage_watch": _tool_manage_watch,
     "manage_schedule": _tool_manage_schedule,
@@ -2749,6 +2823,19 @@ TOOL_GUIDE = """=== 你可以调用工具查数据、也可以调用工具改设
      名字**照抄用户的写法**（昵称、32 位账号 ID、64 位 SteamID 都行），
      不要自己换成别人，也不要塞进 `match_id` 或其它参数。
    - `request_match_parse` 只在用户明确说要催、或复盘提示「录像还没解析好」时用。
+   - `make_highlight_reel`（高光集锦录制包）同样是后台任务：用户要「集锦 / 高光集锦 /
+     精彩片段做成视频 / 把击杀剪出来」时调它。它只**生成 zip 录制包**（任务文件 +
+     录制脚本 + 说明），**不是插件这边出视频** —— 视频要用户自己在装有 Dota 2 的
+     Windows 电脑上跑那个包才录得出来。
+     · 回执到手后告诉用户「集锦录制包正在生成，稍后发到本群」，**不要说「视频已经生成 /
+       已经剪好」**。
+     · **你回复时必须把执行要求说清**（别省）：要用户自己那台 **Windows + 已安装 Dota 2
+       （Steam）** 的电脑；**Python 3.8+ 和 ffmpeg 要他自己准备好**（插件不随包提供运行
+       环境）；先把正在运行的 Dota 2 关掉，再把 zip 整个解压到同一文件夹、双击
+       `START.cmd`（录制时会弹出 Dota 2 窗口，不要关）。成片在 `clips\\` 里。
+     · 用户点了焦点（「以祈求者为主视角」）就填 `focus`；对时长/段数有要求（「长一点」
+       「两分钟」「剪短点」）就填 `total_seconds` / `clip_seconds` / `max_clips`
+       （默认总时长 150 秒、单段最长 25 秒、最多 12 段）。
 
 【三、修改设置类】调了也**不会立刻生效**
 10. `manage_binding` / `manage_watch` / `manage_schedule` 覆盖绑定、解绑、加监听、

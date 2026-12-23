@@ -17,8 +17,10 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sys
 import time
+import zipfile
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Sequence
@@ -47,6 +49,7 @@ try:  # 插件目录被作为包加载时的相对导入
     from . import (
         dota_cache,
         dota_chat,
+        dota_clip_plan,
         dota_conv,
         dota_cron,
         dota_dem_facts,
@@ -125,6 +128,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import dota_cache  # type: ignore[no-redef]
     import dota_chat  # type: ignore[no-redef]
+    import dota_clip_plan  # type: ignore[no-redef]
     import dota_conv  # type: ignore[no-redef]
     import dota_cron  # type: ignore[no-redef]
     import dota_dem_facts  # type: ignore[no-redef]
@@ -1308,6 +1312,9 @@ class Dota2Plugin(Star):
         #: 录像深挖的后台任务：``{key: task}``。与「等待解析」分开两张表，
         #: 因为它们的并发约束不同 —— 等待解析受信号量限制，录像解析受队列限制。
         self._replay_tasks: dict[str, asyncio.Task] = {}
+        #: 高光集锦录制包的后台任务：``{"clip:<umo>:<match_id>": task}``。
+        #: 一张表管「谁正在给哪一场出集锦」，防同一场比赛被重复生成两份 zip。
+        self._clip_tasks: dict[str, asyncio.Task] = {}
         #: 上一次回收录像解析产物的时间戳（见 :meth:`_prune_replay_cache`）。
         #: 启动时清一次，之后每次完整解析完成再触发，节流 :data:`CACHE_PRUNE_INTERVAL`。
         self._cache_pruned_at = 0.0
@@ -5305,6 +5312,25 @@ class Dota2Plugin(Star):
                 "请简短告诉用户「已经开始了，稍后发到本群」，不要复述细节。"
             )
 
+        if kind == "clip":
+            limits: dict = {}
+            for k in ("max_total_seconds", "max_clip_seconds", "max_clips"):
+                if params.get(k):
+                    limits[k] = params[k]
+            note = self._spawn_clip_task(
+                umo, match_id, str(params.get("focus") or "").strip(), limits
+            )
+            logger.info(f"[dota2] 工具发起后台任务 clip: 比赛 {match_id}（{umo}）")
+            return (
+                f"{note}\n"
+                "结果会由插件**直接发到本会话**，不需要再调用这个工具。"
+                "回复时请：① 简短告诉用户「集锦录制包正在生成，稍后发到本群」；"
+                "② 提前把执行要求说清 —— 录制包要在用户自己那台装有 Dota 2 的 Windows 电脑上跑，"
+                "那台电脑上的 Python 3.8+ 和 ffmpeg 要用户自己准备好（插件不提供运行环境），"
+                "先把正在运行的 Dota 2 关掉，再把 zip 整个解压、双击 START.cmd。"
+                "**不要**说「视频已经生成 / 已经剪好」—— 现在只是开始生成录制包。"
+            )
+
         key = self._parse_task_key(umo, match_id, uid)
 
         # 排之前先看这个槽位有没有现成的任务在跑：有就如实回一句
@@ -5349,6 +5375,338 @@ class Dota2Plugin(Star):
             "结果会由插件**直接发到本会话**，不需要再调用这个工具。"
             "请简短告诉用户「已经开始了，稍后发到本群」，不要复述细节。"
         )
+
+    # ------------------------------------------------------------------
+    # 高光集锦录制包（make_highlight_reel 的落地）
+    # ------------------------------------------------------------------
+    def _clip_task_key(self, umo: str, match_id: int) -> str:
+        return f"clip:{umo}:{int(match_id)}"
+
+    @staticmethod
+    def _pid_of_player_slot(slot: Any) -> int | None:
+        """OpenDota 的 ``player_slot`` → 集锦任务里的 pid（0-9）：0-4 天辉，128-132 夜魇。"""
+        try:
+            value = int(slot)
+        except (TypeError, ValueError):
+            return None
+        if 0 <= value < 5:
+            return value
+        if 128 <= value < 133:
+            return 5 + (value - 128)
+        return None
+
+    def _spawn_clip_task(
+        self, umo: str, match_id: int, focus: str = "", limits: dict | None = None
+    ) -> str:
+        """起一个「高光集锦录制包」后台任务，返回要告诉用户的那句话。
+
+        与 ``_spawn_fight_task`` 同形：一张去重表 ``_clip_tasks``，同一会话同一场
+        不会排两份；完成回调负责把槽位清掉。
+        """
+        key = self._clip_task_key(umo, match_id)
+        existing = self._clip_tasks.get(key)
+        if existing is not None and not existing.done():
+            return "ℹ️ 这场比赛的高光集锦已经在生成了，完成后会发到本会话，不用重复提交。"
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - 工具调用一定在事件循环里
+            return "[后台任务启动失败] 当前没有运行中的事件循环。"
+        task = loop.create_task(self._clip_job(umo, match_id, focus, dict(limits or {})))
+        self._clip_tasks[key] = task
+
+        def _forget(_task: object, k: str = key) -> None:
+            self._clip_tasks.pop(k, None)
+
+        task.add_done_callback(_forget)
+        return (
+            f"⏳ 已开始为比赛 {match_id} 生成高光集锦录制包"
+            "（没解析过的局要先下录像解析，可能要等一两分钟），完成后把 zip 和用法直接发到本会话。"
+        )
+
+    async def _clip_job(self, umo: str, match_id: int, focus: str, limits: dict) -> None:
+        """后台任务：生成高光集锦录制包（zip）并发到会话。"""
+        try:
+            await self._clip_job_inner(umo, match_id, focus, limits)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 后台任务不能把异常抛给事件循环
+            logger.exception(f"[dota2] 比赛 {match_id} 的集锦生成异常：{e}")
+            await self._send_to_session(umo, f"❌ 比赛 {match_id} 的高光集锦生成失败：{e}")
+
+    async def _clip_job_inner(
+        self, umo: str, match_id: int, focus: str, limits: dict
+    ) -> None:
+        # 1) 比赛基本数据
+        try:
+            match = await self.api.get_match(match_id)
+        except Exception as e:  # noqa: BLE001
+            await self._send_to_session(umo, f"❌ 拉取比赛 {match_id} 的数据失败：{e}")
+            return
+        players = [p for p in (match or {}).get("players") or [] if isinstance(p, dict)]
+        if not match or not players:
+            await self._send_to_session(
+                umo,
+                f"❌ 查不到比赛 {match_id}：数据源里没有这盘。\n"
+                "可能原因：比赛 ID 写错、该局刚结束还没被收录、或对局方未公开比赛数据。",
+            )
+            return
+        heroes = await self._heroes()
+        if not heroes:
+            await self._send_to_session(
+                umo, f"⚠️ 拿不到英雄常量，比赛 {match_id} 的集锦暂时生成不了，稍后再试一次。"
+            )
+            return
+
+        # 2) 焦点：点名的用本局十人名单消歧（同 query_match_detail 的口径）；
+        #    没点名 → 交给 build_task 按 MVP 兜底
+        focus_pids: list[int] = []
+        if focus:
+            try:
+                focus_ids, _names, failed = await self._resolve_focuses(
+                    focus, players, umo=umo, heroes=heroes
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[dota2] 集锦焦点解析失败：{e}")
+                focus_ids, failed = [], [f"{focus}（{e}）"]
+            pid_by_account: dict[int, int] = {}
+            for p in players:
+                pid = self._pid_of_player_slot(p.get("player_slot"))
+                aid = p.get("account_id")
+                if pid is None or aid is None:
+                    continue
+                try:
+                    pid_by_account[int(aid)] = pid
+                except (TypeError, ValueError):
+                    continue
+            focus_pids = [pid_by_account[a] for a in focus_ids if a in pid_by_account]
+            if not focus_ids:
+                await self._send_to_session(
+                    umo,
+                    "❌ 你点名的焦点玩家没能解析出来：\n"
+                    + "\n".join(f"· {item}" for item in failed)
+                    + "\n建议用 32 位账号 ID、英雄名或本局里的昵称再说一次。这次先不生成集锦。",
+                )
+                return
+            if not focus_pids:
+                await self._send_to_session(
+                    umo,
+                    f"❌ 你点名的「{focus}」不在比赛 {match_id} 的十人名单里，没法定焦点，"
+                    "这次先不生成集锦。换一个在场的人（或英雄名）再试。",
+                )
+                return
+
+        # 3) 本地回放产物（要 fine.csv；没有就重下一次录像重新解析）
+        workdir = os.path.join(self._replay_engine_dir(), "replays", str(match_id))
+        try:
+            ok = await self._ensure_clip_replay(match, match_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[dota2] 比赛 {match_id} 集锦的录像准备失败：{e}")
+            ok = False
+        if not ok:
+            await self._send_to_session(
+                umo,
+                f"❌ 比赛 {match_id} 的录像拿不到或解析不出来，这次剪不了集锦。\n"
+                "常见原因：录像已过期（通常只保留两周）、没有可用录像地址、或本地解析失败。",
+            )
+            return
+
+        # 4) 团战（优先用本地 combat 聚出来的）与胜率曲线（可选：拿不到只是少「胜率拐点」标签）
+        try:
+            if not match.get("teamfights"):
+                self._attach_dem_teamfights(match, match_id, heroes)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[dota2] 比赛 {match_id} 集锦：本地团战聚不出来：{e}")
+        try:
+            await self._load_win_curve(match, match_id)
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"[dota2] 比赛 {match_id} 集锦：胜率曲线没拿到（不影响出包）：{e}")
+
+        # 5) 选段 + 写任务
+        try:
+            try:
+                dem_url = await self._match_replay_url(match, match_id)
+            except Exception:  # noqa: BLE001 - 只是写进任务里、给用户手动备料时参考的下载地址
+                dem_url = str(match.get("replay_url") or "")
+            task = dota_clip_plan.build_task(
+                match,
+                workdir,
+                heroes,
+                focus_pids=focus_pids or None,
+                limits=limits or None,
+                dem_url=dem_url,
+                dem_name=f"{match_id}.dem",
+                match_id=match_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"[dota2] 比赛 {match_id} 集锦选段失败：{e}")
+            await self._send_to_session(umo, f"❌ 比赛 {match_id} 的集锦选段失败：{e}")
+            return
+
+        clips = task.get("clips") or []
+        if not clips:
+            note = f"⚠️ 比赛 {match_id} 没剪出任何高光片段。"
+            for w in task.get("warnings") or []:
+                note += f"\n· {w}"
+            await self._send_to_session(umo, note)
+            return
+
+        # 6) 打包（任务 + 录制脚本 + 说明）→ 发文件 → 发执行说明
+        out_dir = Path(self.data_dir) / "dota-clip" / str(match_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dota_clip_plan.write_task(str(out_dir / f"{match_id}.clip.json"), task)
+        tool_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "tools", "dota-clip"
+        )
+        for name in ("capture.py", "START.cmd", "runbook.md"):
+            src = os.path.join(tool_dir, name)
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"集锦录制包缺少随包文件：{src}")
+            shutil.copyfile(src, str(out_dir / name))
+        zip_path = Path(self.data_dir) / "dota-clip" / f"dota-clip_{match_id}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name in ("START.cmd", f"{match_id}.clip.json", "capture.py", "runbook.md"):
+                zf.write(str(out_dir / name), arcname=f"dota-clip_{match_id}/{name}")
+        logger.info(
+            f"[dota2] 比赛 {match_id} 集锦录制包已生成：{zip_path}（{len(clips)} 段）"
+        )
+
+        # 焦点显示名（focus pid → 该玩家英雄的中文名）
+        hero_cn: dict[int, str] = {}
+        for p in players:
+            pid = self._pid_of_player_slot(p.get("player_slot"))
+            hid = p.get("hero_id")
+            info = heroes.get(hid) if hid is not None else None
+            if info is None and hid is not None:
+                info = heroes.get(str(hid))
+            if pid is not None and isinstance(info, dict):
+                hero_cn[pid] = str(info.get("localized_name") or "")
+        focus_info = task.get("focus") or {}
+        focus_txt = "、".join(
+            hero_cn.get(int(pid), f"pid {pid}") for pid in (focus_info.get("pids") or [])
+        ) or "—"
+        focus_source = "点名" if focus_info.get("source") == "explicit" else "MVP 自动"
+
+        sent = await self._send_file(umo, str(zip_path), f"dota-clip_{match_id}.zip")
+        if not sent:
+            await self._send_to_session(
+                umo,
+                "⚠️ 集锦录制包已生成，但文件消息没能发出去（平台可能不支持文件或大小受限）。\n"
+                f"文件在服务器的：{zip_path}",
+            )
+            return
+        await self._send_to_session(umo, self._clip_usage_text(task, focus_txt, focus_source))
+
+    async def _ensure_clip_replay(self, match: dict, match_id: int) -> bool:
+        """确保 ``replays/<id>/`` 下有集锦要用的产物：combat.jsonl / hp.csv / fine.csv / meta.json。
+
+        与 :meth:`_ensure_local_replay` 的差别：那边 ``skip_fine=True``（只写战报不需要逐帧），
+        这里**特意要 fine.csv**（极限逃生 / 残血反杀靠 0.1 秒血量 + 位置）；缓存里没有就
+        重下一次录像重新解析一次（``skip_fine=False``）。
+        """
+        engine = self._replay_engine_dir()
+        workdir = os.path.join(engine, "replays", str(match_id))
+        os.makedirs(workdir, exist_ok=True)
+        needed = ("combat.jsonl", "hp.csv", "fine.csv", "meta.json")
+
+        def _ready() -> bool:
+            return all(
+                os.path.isfile(os.path.join(workdir, name))
+                and os.path.getsize(os.path.join(workdir, name)) > 0
+                for name in needed
+            )
+
+        if _ready():
+            return True
+        url = await self._match_replay_url(match, match_id)
+        if not url:
+            logger.warning(f"[dota2] 比赛 {match_id} 没有可用 replay URL，集锦生成不了")
+            return False
+        demo = os.path.join(workdir, "m.dem")
+        packed = os.path.join(workdir, "m.dem.bz2")
+        if not os.path.exists(demo):
+            await dota_replay_parse.download_replay(url, packed)
+            dota_replay_parse.unpack_replay(packed, demo)
+            try:
+                os.remove(packed)
+            except OSError:
+                pass
+        try:
+            tracks = dota_replay.tracks_binary()
+            if tracks:
+                # fine 一定要：skip_fine=True 不会建 fine.csv，极限逃生 / 残血反杀会整类失效
+                await dota_replay_parse.run_tracks_all(
+                    tracks, demo, workdir, stride=2, skip_fine=False
+                )
+            else:
+                # 非常见平台（没有内置 dota-tracks 二进制）：退回引擎里的 Java 导出器
+                java = self._replay_runtime().java
+                await dota_replay_parse.run_java(
+                    java, engine, "Snap",
+                    [demo, os.path.join(workdir, "hp.csv"), os.path.join(workdir, "ward.csv")],
+                )
+                await dota_replay_parse.run_java(
+                    java, engine, "Dump", [demo, os.path.join(workdir, "combat.jsonl")]
+                )
+                await dota_replay_parse.run_java(
+                    java, engine, "Eco", [demo, os.path.join(workdir, "items.csv")]
+                )
+                if dota_replay.has_fine_exporter(engine):
+                    await dota_replay_parse.run_java(
+                        java, engine, "Fine", [demo, os.path.join(workdir, "fine.csv")]
+                    )
+            Path(workdir, "cache_version").write_text("5", encoding="utf-8")
+        finally:
+            try:
+                os.remove(demo)
+            except OSError:
+                pass
+        self._schedule_cache_prune(match_id)
+        return _ready()
+
+    @staticmethod
+    def _clip_usage_text(task: dict, focus_txt: str, focus_source: str) -> str:
+        """zip 发出去之后跟的那条固定说明：这次剪了什么 + **用户自己要做的事**。
+
+        执行要求写死在插件侧而不是交给模型转述：Python / ffmpeg 要用户自己装、
+        要关掉正在运行的 Dota 2、要解压整个 zip 这几个点，漏一个用户就跑不起来。
+        """
+        clips = task.get("clips") or []
+        total = sum(float(c["t1"]) - float(c["t0"]) for c in clips)
+        by_kind: dict[str, int] = {}
+        for c in clips:
+            by_kind[c["kind"]] = by_kind.get(c["kind"], 0) + 1
+        kind_zh = (
+            ("focus_kill", "焦点击杀"), ("multi_kill", "多杀"), ("teamfight", "团战"),
+            ("escape", "极限逃生"), ("clutch_kill", "残血反杀"), ("rescue", "救人"),
+        )
+        mix = " · ".join(f"{zh} {by_kind[k]}" for k, zh in kind_zh if by_kind.get(k))
+        lines = [
+            f"🎬 高光集锦录制包：比赛 {task.get('match_id')}"
+            f"（{len(clips)} 段 · 共 {total:.0f} 秒）",
+            f"焦点：{focus_txt}（{focus_source}）；类型：{mix}",
+            "",
+        ]
+        head = clips[:6]
+        for c in head:
+            lines.append(f"· {c.get('label') or c.get('caption') or c.get('kind')}")
+        if len(clips) > len(head):
+            lines.append(f"· ……还有 {len(clips) - len(head)} 段（见包里的任务文件）")
+        lines += [
+            "",
+            "⚠️ 怎么用（插件只生成任务包，视频要在你自己的电脑上录）：",
+            "1. 准备一台 Windows 电脑：装好并登录过 Steam + Dota 2；另外**自己装好 Python 3.8+ 和 ffmpeg**"
+            "（这两样不随包提供，装完确认命令行里能调用 python 和 ffmpeg）。",
+            "2. 录之前先把正在运行的 Dota 2 关掉。",
+            "3. 把 zip 整个解压到同一个文件夹，双击 START.cmd；它会先预检，再自动启动 Dota 2 回放、"
+            "逐段录制、转码、拼成整片（期间弹出的 Dota 2 窗口不要关）。",
+            "   不想双击也可以照包里 runbook.md 用命令行：python capture.py <比赛ID>.clip.json",
+            f"4. 成片：clips\\{task.get('match_id')}_highlights.mp4（各分段 clips\\h01.mp4 …，"
+            "结果清单 clips\\result.json）。",
+        ]
+        warnings = task.get("warnings") or []
+        if warnings:
+            lines += ["", "备注：" + "；".join(str(w) for w in warnings)]
+        return "\n".join(lines)
 
     async def _nlu_async_parse(self, umo: str, match_id: int) -> None:
         """可选操作：用户明确要求时，向 OpenDota 提交远端解析申请。"""
@@ -12358,6 +12716,16 @@ class Dota2Plugin(Star):
             if not task.done():
                 task.cancel()
         for task in replay_tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        clip_tasks = list(self._clip_tasks.values())
+        self._clip_tasks.clear()
+        for task in clip_tasks:
+            if not task.done():
+                task.cancel()
+        for task in clip_tasks:
             try:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001

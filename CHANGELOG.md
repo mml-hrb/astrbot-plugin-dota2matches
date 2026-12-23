@@ -9,6 +9,15 @@
 
 ---
 
+## v2.11.18 — 2026-12-23
+
+- **高光集锦（新功能，独立于团战复盘 HTML）**：新增 `dota_clip_plan.py`，从本地 DEM 产物选段——焦点击杀 / 多杀 / 精彩团战（含「胜率最大拐点」）/ 极限逃生 / 残血反杀 / 救人；按精彩分排序 + 类型配额 + 重叠去重 + 总时长 150 秒 / 单段 25 秒 / 12 段上限（均经工具参数可调）；击杀窗口从「击杀者 ↔ 被杀者」的交手伤害事件回溯（不固定前几秒）；解说模板只用数据事实与英雄中文名。
+- **录制包 `tools/dota-clip/`**：`capture.py` 用 Dota 2 离线回放逐帧导出 TGA + ffmpeg 合成 mp4 并拼成整片，`START.cmd` 双击入口，`runbook.md` 说明。不随包提供运行环境：需用户本机自备 Windows + Steam Dota 2 + Python 3.8+ + ffmpeg。
+- **工具 `make_highlight_reel`**（慢工具，`kind="clip"`）：参数 `match_id` / `focus` / `total_seconds`（默认 150）/ `clip_seconds`（默认 25）/ `max_clips`（默认 12）。后台生成 `dota-clip_<比赛ID>.zip` 发到会话并附执行说明；本地缓存缺 `fine.csv` 时自动重下录像重解析（`run_tracks_all(skip_fine=False)`）。自然语言说「集锦 / 高光」由模型直接选该工具；话题路由高置信词补「集锦」「高光」。
+- 新增 `test_clip_plan.py`（11 项）、`test_clip_tool.py`（5 项）。
+
+---
+
 ## v2.11.17 — 2026-12-22
 
 - **本地 DEM 解析补齐 OpenDota 字段（两批）**：新增 `dota_dem_facts.py`，只读本地导出产物补回伤害构成 / 击杀网络 / 目标资源 / 技能与道具使用 / 眼位归属 / 对线效率 / 存活时长 / 关键事件等。导出器 `dota-tracks` 补 `meta.json`（PlayerResource 计数、技能加点、控制时长、参团率、APM、符文、买活、选人、眼位离场、聊天轮盘、出门装）与 `lane.csv`（前 10 分钟地图格子），转发 `on_combat_log` / `on_chat_event` / `on_game_end` 给采集器；`combat.jsonl` 追加 tick / 比赛秒 / 幻象标志 / 原因码 / 物品 key 等新键；修 `econ.csv` 的 `game_t` 开赛点漂移与 `PICKUP_RUNE` 时间为 0；`ward.csv` / `visibility.csv` / `fine.csv` 时间轴统一到引擎轴（原早 `net_tick_offset/30` ≈ 19.67 秒）；重编 Linux / Windows 二进制（两平台产物 md5 一致）。
