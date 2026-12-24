@@ -9,7 +9,7 @@
 
 ---
 
-## v2.11.18.1 — 2026-12-24
+## v2.11.19 — 2026-12-24
 
 - **插件市场合规整改（两条）**：录像解析默认目录与缓存从硬编码的 `/AstrBot/data/work/dota-replay` 改到插件数据目录下的 `dota-replay/`（`data/plugin_data/astrbot_plugin_dota2/dota-replay`）；团战回放分享不再写 AstrBot dashboard 的静态目录，改为存到插件数据目录的 `replay_share/`，由插件自带的只读 HTTP 服务对外提供在线链接。
 - **内置只读回放服务 `dota_share.ShareServer`**（标准库 asyncio，无新依赖）：只认 `GET` / `HEAD` 与 `d2r-<随机>.html`，其余 404 / 405；`initialize` 启动、`terminate` 停止；新增配置 `replay_share_port`（默认 6200），容器部署需映射该端口；没配 `replay_share_base_url` 且服务没起来时不发链接。
