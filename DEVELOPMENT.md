@@ -3078,7 +3078,7 @@ STRATZ 的 `match` 与 OpenDota 的 `/matches/{id}` 不是「字段多少」的�
 | `parse_fallback_unparsed` | true | 超时后是否自动改用现有数据出一份「未解析版」报告（关闭则只发通知） |
 | `parse_notify_progress` | true | 等待期间是否每次检查都播报进度（群聊嫌吵可关闭） |
 | `parse_max_concurrent` | 3 | 同时等待解析的场次上限，超出后退化为「直接用基础数据出报告」 |
-| `replay_engine_dir` | 空 | 录像解析引擎目录，留空用 `data/work/dota-replay`（该目录在宿主机挂载点上，容器重建不丢）。目录里要有 `classes/`（导出器）与 `lib/`（Clarity 等 jar） |
+| `replay_engine_dir` | 空 | 录像解析引擎目录，留空用插件数据目录下的 `dota-replay`（`data/plugin_data/astrbot_plugin_dota2/dota-replay`）。目录里要有 `classes/`（导出器）与 `lib/`（Clarity 等 jar） |
 | `replay_java_path` | 空 | Java 可执行文件路径，留空依次试「引擎目录下 `jre/bin/java` → PATH 里的 `java`」。需要 **Java 21+**，跑不起来会归类成「版本或架构不匹配」。`/d2 团战 环境` 的输出就是 `dota_replay.check_runtime()` 的报告 |
 | `replay_cache_enabled` | 开 | 自动回收 `replays/<match_id>/`。见下文「录像解析产物的磁盘回收」 |
 | `replay_cache_keep_days` | 14 | 解析产物保留天数；`0` 关闭天数判据 |
@@ -3677,7 +3677,7 @@ python export_kb.py --dry-run  # 只统计
 docker exec astrbot python -c "
 import sys; sys.path.insert(0,'/AstrBot/data/plugins/astrbot_plugin_dota2')
 import dota_replay
-st = dota_replay.check_runtime(engine_dir=dota_replay.DEFAULT_ENGINE_DIR, keyword='/d2')
+st = dota_replay.check_runtime(engine_dir='/AstrBot/data/plugin_data/astrbot_plugin_dota2/dota-replay', keyword='/d2')
 print(st.ok, st.problems)"
 ```
 
@@ -4055,7 +4055,7 @@ Java 运行时（**21 或更高**）、解析引擎（目录下要有 `classes/`
 插件市场装来的机器通常一样都没有。`dota_replay.check_runtime()` 先检测再干活，
 缺什么直接给安装命令（`/d2 团战 环境` 就打印它），不要等十几秒后抛栈。
 
-引擎默认放 `data/work/dota-replay`：该目录是宿主机挂载进来的，容器重建不丢；容器的 `/usr` 是临时的。
+引擎（及解析缓存）默认放插件数据目录下的 `dota-replay`（`data/plugin_data/astrbot_plugin_dota2/dota-replay`）：该目录在数据卷上，容器重建不丢；容器的 `/usr` 是临时的。
 
 引擎的 `classes/` 里除了 `Run` / `Snap` / `Position` / `Eco` 这几个导出器，还要有 **`WinCurve`**
 （胜率曲线）。它缺失不会报错，只会让战报里静默少掉「胜负走势」与阵容先验两段 ——
@@ -4470,25 +4470,26 @@ y 轴翻转 = (24576 - worldY) × 0.3125
 
 离线回归：`python -m unittest test_dota_icons -v`（20 条，全部打桩，不联网）。
 
-### 回放托管（`dota_share`）
+### 回放分享（`dota_share`）
 
-回放生成后除了发文件，还会另存一份到 AstrBot dashboard 的静态目录，返回一条可点链接。选这个落点不是随手定的：
+回放生成后除了发文件，还会另存一份到插件数据目录的 `replay_share/`，再由插件内置的只读 HTTP 服务对外提供，返回一条可点链接（2026-12-24 插件市场整改后改成这个形态）。
 
-- **服务器上没有 nginx**，80/443 也不在安全组里，唯一对外可达的 HTTP 是 dashboard（6185）。
-- **dashboard 的静态资源不鉴权**：`/assets/*.js` 匿名可取，不存在的路径直接 404（没有 SPA fallback）。插件自己注册的 `/api/plug/` 反而要走登录态，用不了。
-- 于是「往 `dist/` 写文件」成了零成本方案：不用装服务、不用开端口、不用改安全组。
+为什么不再写 AstrBot dashboard 的静态目录：
+
+- 市场要求持久化文件只能落在 `data/plugin_data/<插件名>/` 下；dashboard 的 `dist/` 是宿主程序目录，升级 / 重建容器就丢，也踩了「数据不入插件数据目录」这条线。
+- dashboard 静态目录是唯一匿名可取的 HTTP 入口（`register_web_api` 与插件页面全部按 dashboard 登录态鉴权），搬走之后要保住「手机上点开就看」，只能由插件自己监听一个端口。
 
 落地要点：
 
-- 目录用 `astrbot.__file__` 推导（`<包>/dashboard/dist`），不写死路径；找不到就返回 `None`，调用方退回只发文件。
+- 文件写到 `<data_dir>/replay_share/`（`ShareServer` 只服务这一个目录），不碰 dashboard 任何路径。
+- 内置服务：`dota_share.ShareServer`，aiohttp `AppRunner + TCPSite`，在 `initialize()` 启动、`terminate()` 停止；只注册 `GET /{name}`（HEAD 自动支持），`_NAME_RE` 不匹配即 404 —— 不列目录、不读别的文件、路径穿越进不来。
+- 端口：`replay_share_port`（默认 6200；6185 是 dashboard、6199 是 napcat 预留）。**容器部署要加 `-p 6200:6200` 并在安全组放行**，否则链接打不开。服务起不来只记 warning。
 - 文件名 `d2r-<12位随机>.html`，**不带比赛 ID** —— 带 ID 就等于可枚举。`_NAME_RE` 同时是清理的白名单。
-- 公网前缀：配置优先；留空则先问云厂商元数据（`100.100.100.200`，快且不走公网），再退回 ipify。都失败就放弃 —— **宁可只发文件，也不发一个点不开的链接**。
+- 公网前缀：`replay_share_base_url` 优先；留空则先问云厂商元数据（`100.100.100.200`，快且不走公网），再退回 ipify。都失败就放弃 —— **宁可只发文件，也不发一个点不开的链接**。没配前缀时还要求内置服务确实在跑（避免死链）。
 - 用 `copyfile` 不用 `copy2`：新文件的 mtime 必须是发布时刻，否则源文件的旧时间会让它刚发出去就被清理掉。
 - 清理每次发布时顺手跑：只删 `d2r-*.html` 且超过 TTL 的**普通文件**，别人的文件、同名目录、其它扩展名一概不碰。
 
-明确接受的代价：文件在容器可写层（不是挂载卷），**AstrBot 升级或重建容器会丢**，旧链接失效。回放本来就是看完即弃，但不要用它做长期存档。
-
-离线回归：`python -m unittest test_dota_share -v`（19 条，全部临时目录 + 打桩，不联网、不写宿主）。
+离线回归：`python -m unittest test_dota_share -v`（全部临时目录 / 本机回环，不联网、不写宿主）。
 
 ### 决定性动作聚焦（`ev` → 压暗其余）
 

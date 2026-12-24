@@ -439,7 +439,7 @@
     "description": "录像解析引擎目录",
     "type": "string",
     "default": "",
-    "hint": "留空则用默认的 data/work/dota-replay。目录里需要有 classes/（导出器）与 lib/（Clarity 等 jar）。解析录像需要额外的 JRE，详见「/d2 团战 环境」的输出。"
+    "hint": "留空则用插件数据目录下的 dota-replay（即 data/plugin_data/astrbot_plugin_dota2/dota-replay），录像解析的缓存也落在这里。目录里需要有 classes/（导出器）与 lib/（Clarity 等 jar）—— 只在非常见平台（ARM / macOS）回退 Java 路径时才用得上。解析录像需要额外的 JRE，详见「/d2 团战 环境」的输出。"
   },
   "replay_java_path": {
     "description": "Java 可执行文件路径",
@@ -469,19 +469,25 @@
     "description": "为团战回放生成在线链接",
     "type": "bool",
     "default": true,
-    "hint": "发完回放文件后，再补一条网页链接，手机上点开就看，不用下载再找浏览器打开。实现方式是把回放另存一份到 AstrBot dashboard 的静态目录，借它已经对外开着的端口（默认 6185）访问 —— 所以不需要额外装 web 服务，也不用开新端口。**链接无鉴权**，文件名是随机串、猜不到；默认 72 小时自动清理。注意 AstrBot 升级或重建容器后这些文件会丢，旧链接随之失效。不想要链接就关掉，回放照常发文件。"
+    "hint": "发完回放文件后，再补一条网页链接，手机上点开就看，不用下载再找浏览器打开。实现方式：把回放另存一份到插件数据目录的 replay_share/，由插件内置的只读 HTTP 服务（默认监听 6200 端口）对外提供 —— 不写 AstrBot 的任何目录，也不依赖 dashboard。部署时要把这个端口映射到容器外并在防火墙 / 安全组放行，否则链接打不开。**链接无鉴权**，文件名是随机串、猜不到；默认 72 小时自动清理。不想要链接就关掉，回放照常发文件。"
+  },
+  "replay_share_port": {
+    "description": "内置回放服务监听端口",
+    "type": "int",
+    "default": 6200,
+    "hint": "容器部署要在 docker run 里加 -p 6200:6200 并在安全组放行，链接才点得开。服务只认 replay_share/ 目录里 d2r-*.html 这种随机文件名，不列目录、不读别的文件。填 0 让系统分配（仅调试用）。改了端口记得同步上面的访问前缀。"
   },
   "replay_share_base_url": {
     "description": "回放链接的访问前缀",
     "type": "string",
     "default": "",
-    "hint": "例如 http://1.2.3.4:6185 或 https://dota.example.com。留空则自动探测公网 IP 并拼上 6185 端口（先问云厂商元数据，再退回 ipify）；探测不到就只发文件、不发链接。挂了域名或改了面板端口的填这里。"
+    "hint": "例如 http://1.2.3.4:6200 或 https://dota.example.com。留空则自动探测本机公网 IP 并拼上监听端口（先问云厂商元数据，再退回 ipify）；探测不到就只发文件、不发链接。填了之后即使内置服务没开也会发链接 —— 适合自己用 nginx 等把 replay_share/ 目录反代出去的场景。"
   },
   "replay_share_ttl_hours": {
     "description": "回放链接保留小时数",
     "type": "int",
     "default": 72,
-    "hint": "每次生成新回放时顺手清掉过期的。放太久没意义（录像本身也只留两周），而且这些文件占的是容器可写层。填 0 表示不自动清理。"
+    "hint": "每次生成新回放时顺手清掉 replay_share/ 里过期的。放太久没意义（录像本身也只留两周）。填 0 表示不自动清理。"
   },
   "watch_enabled": {
     "description": "启用比赛监听",

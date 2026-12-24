@@ -1,5 +1,6 @@
-"""回放托管的离线测试：只碰临时目录，不联网、不写宿主。"""
+"""回放分享的离线测试：只碰临时目录与本机回环地址，不联网、不写宿主。"""
 
+import asyncio
 import os
 import tempfile
 import time
@@ -29,9 +30,9 @@ class BaseUrlTest(unittest.TestCase):
         cases = {
             "": "",
             "   ": "",
-            "http://1.2.3.4:6185/": "http://1.2.3.4:6185",
+            "http://1.2.3.4:6200/": "http://1.2.3.4:6200",
             "https://x.cn/": "https://x.cn",
-            "1.2.3.4:6185": "http://1.2.3.4:6185",
+            "1.2.3.4:6200": "http://1.2.3.4:6200",
         }
         for raw, want in cases.items():
             self.assertEqual(share.normalize_base(raw), want, raw)
@@ -77,7 +78,7 @@ class BaseUrlTest(unittest.TestCase):
             return Resp(b"203.0.113.9\n")
 
         with mock.patch("urllib.request.urlopen", side_effect=fake):
-            self.assertEqual(share.detect_public_base(port=6185), "http://203.0.113.9:6185")
+            self.assertEqual(share.detect_public_base(port=6200), "http://203.0.113.9:6200")
         self.assertEqual(len(calls), 2)
 
 
@@ -85,8 +86,8 @@ class PublishTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.dist = root / "dist"
-        self.dist.mkdir()
+        self.share = root / "replay_share"
+        self.share.mkdir()
         self.src = root / "replay.html"
         self.src.write_text("<html>ok</html>", encoding="utf-8")
 
@@ -94,11 +95,11 @@ class PublishTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_publish_copies_and_returns_url(self):
-        url = share.publish(self.src, dist_dir=self.dist, base_url="http://1.2.3.4:6185")
+        url = share.publish(self.src, share_dir=self.share, base_url="http://1.2.3.4:6200")
         self.assertIsNotNone(url)
         name = url.rsplit("/", 1)[-1]
         self.assertRegex(name, r"^d2r-[A-Za-z0-9_-]{12}\.html$")
-        copy = self.dist / name
+        copy = self.share / name
         self.assertTrue(copy.is_file())
         self.assertEqual(copy.read_text(encoding="utf-8"), "<html>ok</html>")
         # 源文件必须还在 —— 本地那份还要拿去当文件消息发
@@ -107,40 +108,53 @@ class PublishTest(unittest.TestCase):
     def test_published_file_age_counts_from_now(self):
         old = time.time() - 10 * 86400
         os.utime(self.src, (old, old))
-        url = share.publish(self.src, dist_dir=self.dist, base_url="http://x")
-        copy = self.dist / url.rsplit("/", 1)[-1]
+        url = share.publish(self.src, share_dir=self.share, base_url="http://x")
+        copy = self.share / url.rsplit("/", 1)[-1]
         self.assertGreater(copy.stat().st_mtime, time.time() - 60,
                            "刚发布的文件不能带着源文件的旧 mtime，否则马上被清理")
 
     def test_missing_source(self):
-        self.assertIsNone(share.publish(self.dist / "nope.html", dist_dir=self.dist,
+        self.assertIsNone(share.publish(self.share / "nope.html", share_dir=self.share,
                                         base_url="http://x"))
 
-    def test_missing_dist(self):
-        self.assertIsNone(share.publish(self.src, dist_dir=self.dist / "none",
-                                        base_url="http://x"))
+    def test_missing_share_dir_argument(self):
+        self.assertIsNone(share.publish(self.src, share_dir=None, base_url="http://x"))
+
+    def test_creates_share_dir_when_absent(self):
+        """分享目录不存在时自动建 —— 插件第一次跑不用人工先建目录。"""
+        target = Path(self.tmp.name) / "fresh" / "replay_share"
+        url = share.publish(self.src, share_dir=target, base_url="http://x")
+        self.assertIsNotNone(url)
+        self.assertTrue((target / url.rsplit("/", 1)[-1]).is_file())
 
     def test_no_base_url(self):
         with mock.patch.object(share, "detect_public_base", return_value=""):
-            self.assertIsNone(share.publish(self.src, dist_dir=self.dist, base_url=""))
-        self.assertEqual(list(self.dist.iterdir()), [], "探测不到公网地址时不该留下文件")
+            self.assertIsNone(share.publish(self.src, share_dir=self.share, base_url=""))
+        self.assertEqual(list(self.share.iterdir()), [], "探测不到公网地址时不该留下文件")
 
     def test_trailing_slash_in_base(self):
-        url = share.publish(self.src, dist_dir=self.dist, base_url="http://1.2.3.4:6185/")
-        self.assertTrue(url.startswith("http://1.2.3.4:6185/d2r-"))
+        url = share.publish(self.src, share_dir=self.share, base_url="http://1.2.3.4:6200/")
+        self.assertTrue(url.startswith("http://1.2.3.4:6200/d2r-"))
         self.assertNotIn("//d2r-", url)
+
+    def test_never_touches_outside_share_dir(self):
+        """只往 share_dir 里写，源文件所在目录不该多出任何东西。"""
+        before = set(p.name for p in Path(self.tmp.name).iterdir())
+        share.publish(self.src, share_dir=self.share, base_url="http://x")
+        after = set(p.name for p in Path(self.tmp.name).iterdir())
+        self.assertEqual(before, after)
 
 
 class PruneTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.dist = Path(self.tmp.name)
+        self.share = Path(self.tmp.name)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def _touch(self, name, age_hours):
-        p = self.dist / name
+        p = self.share / name
         p.write_text("x", encoding="utf-8")
         ts = time.time() - age_hours * 3600
         os.utime(p, (ts, ts))
@@ -151,7 +165,7 @@ class PruneTest(unittest.TestCase):
         fresh = self._touch("d2r-bbbbbbbbbbbb.html", 1)
         foreign = self._touch("index.html", 1000)
         sneaky = self._touch("d2r-notes.txt", 1000)
-        removed = share.prune(self.dist, ttl_hours=72)
+        removed = share.prune(self.share, ttl_hours=72)
         self.assertEqual(removed, 1)
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists())
@@ -160,88 +174,125 @@ class PruneTest(unittest.TestCase):
 
     def test_ttl_zero_disables(self):
         p = self._touch("d2r-cccccccccccc.html", 1000)
-        self.assertEqual(share.prune(self.dist, ttl_hours=0), 0)
+        self.assertEqual(share.prune(self.share, ttl_hours=0), 0)
         self.assertTrue(p.exists())
 
     def test_missing_dir_is_not_an_error(self):
-        self.assertEqual(share.prune(self.dist / "none"), 0)
+        self.assertEqual(share.prune(self.share / "none"), 0)
 
     def test_subdirectories_untouched(self):
-        sub = self.dist / "d2r-aaaaaaaaaaaa.html"
+        sub = self.share / "d2r-aaaaaaaaaaaa.html"
         sub.mkdir()
-        self.assertEqual(share.prune(self.dist, ttl_hours=1), 0)
+        self.assertEqual(share.prune(self.share, ttl_hours=1), 0)
         self.assertTrue(sub.is_dir())
 
     def test_publish_prunes_old_files(self):
         stale = self._touch("d2r-dddddddddddd.html", 200)
-        src = self.dist / "src.html"
+        src = self.share / "src.html"
         src.write_text("a", encoding="utf-8")
-        url = share.publish(src, dist_dir=self.dist, base_url="http://x", ttl_hours=72)
+        url = share.publish(src, share_dir=self.share, base_url="http://x", ttl_hours=72)
         self.assertIsNotNone(url)
         self.assertFalse(stale.exists(), "发布时顺手清掉过期的")
 
 
-class DefaultDirTest(unittest.TestCase):
-    def test_returns_none_without_astrbot(self):
-        with mock.patch.dict("sys.modules", {"astrbot": None}):
-            # astrbot 存在但导入失败时也不能抛
-            self.assertIsNone(share.default_dist_dir())
-
-    def test_returns_dir_when_package_points_here(self):
-        """包内 dist 有 index.html 时可用（老版本部署走这条）。"""
+class ShareDirTest(unittest.TestCase):
+    def test_share_dir_lives_under_plugin_data_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "astrbot"
-            dist = fake / "dashboard" / "dist"
-            dist.mkdir(parents=True)
-            (dist / "index.html").write_text("", encoding="utf-8")
-            (fake / "__init__.py").write_text("", encoding="utf-8")
-            mod = type("M", (), {"__file__": str(fake / "__init__.py")})
-            with mock.patch.dict("sys.modules", {"astrbot": mod}):
-                got = share.default_dist_dir()
-            self.assertEqual(got, dist.resolve())
+            got = share.share_dir_for(tmp)
+            self.assertEqual(got, Path(tmp) / "replay_share")
+            self.assertTrue(got.is_dir())
 
-    def test_prefers_data_dir_over_package(self):
-        """data/dist 优先 —— 这是 12-07 升级后真正被服务的目录。
 
-        回归用例：本模块曾只认包内路径，AstrBot 升级到 data/dist 之后
-        写进去的文件再也访问不到，托管链接全部 404。
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp) / "data"
-            (data / "dist").mkdir(parents=True)
-            (data / "dist" / "index.html").write_text("", encoding="utf-8")
+class ShareServerTest(unittest.IsolatedAsyncioTestCase):
+    """内置只读服务：起在本机回环的随机端口上，用裸 asyncio 发请求验证。"""
 
-            fake = Path(tmp) / "astrbot"
-            pkg_dist = fake / "dashboard" / "dist"
-            pkg_dist.mkdir(parents=True)
-            (pkg_dist / "index.html").write_text("", encoding="utf-8")
-            (fake / "__init__.py").write_text("", encoding="utf-8")
-            mod = type("M", (), {"__file__": str(fake / "__init__.py")})
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.share = Path(self.tmp.name) / "replay_share"
+        self.share.mkdir()
+        # 一个"别人的"文件：名字不在白名单里，绝不能被服务出去
+        (self.share / "index.html").write_text("secret", encoding="utf-8")
+        self.src = Path(self.tmp.name) / "replay.html"
+        self.src.write_text("<html>你好</html>", encoding="utf-8")
+        self.srv = share.ShareServer(self.share, host="127.0.0.1", port=0)
+        self.assertTrue(await self.srv.start())
+        self.port = self.srv.bound_port
 
-            fake_paths = mock.MagicMock()
-            fake_paths.get_astrbot_data_path = lambda: str(data)
-            with mock.patch.dict("sys.modules", {
-                "astrbot": mod,
-                "astrbot.core.utils.astrbot_path": fake_paths,
-            }):
-                got = share.default_dist_dir()
-            self.assertEqual(got, (data / "dist").resolve(),
-                             "必须优先用 data/dist，否则服务读不到")
+    async def asyncTearDown(self):
+        await self.srv.stop()
+        self.tmp.cleanup()
 
-    def test_rejects_dir_without_index_html(self):
-        """没有 index.html 的目录不是有效 WebUI，不能往里写。
+    async def _request(self, method: str, path: str):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write(
+            f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(), timeout=5)
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split()[1])
+        headers = {}
+        for line in lines[1:]:
+            key, _, value = line.partition(b":")
+            headers[key.decode().strip().lower()] = value.decode().strip()
+        return status, headers, body
 
-        实测：包内 dist 现在就没有 index.html（AstrBot 只把它当 bundled 回退），
-        选中它等于把文件丢进黑洞。
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "astrbot"
-            (fake / "dashboard" / "dist").mkdir(parents=True)
-            (fake / "__init__.py").write_text("", encoding="utf-8")
-            mod = type("M", (), {"__file__": str(fake / "__init__.py")})
-            with mock.patch.dict("sys.modules", {"astrbot": mod}):
-                got = share.default_dist_dir()
-            self.assertIsNone(got, "没有 index.html 的目录不该被选中")
+    async def test_serves_published_file(self):
+        url = share.publish(
+            self.src, share_dir=self.share,
+            base_url=f"http://127.0.0.1:{self.port}",
+        )
+        self.assertIsNotNone(url)
+        name = url.rsplit("/", 1)[-1]
+        status, headers, body = await self._request("GET", f"/{name}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body.decode("utf-8"), "<html>你好</html>")
+        self.assertIn("text/html", headers["content-type"])
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+
+    async def test_head_returns_headers_without_body(self):
+        url = share.publish(self.src, share_dir=self.share, base_url="http://x")
+        name = url.rsplit("/", 1)[-1]
+        status, headers, body = await self._request("HEAD", f"/{name}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers["content-length"], str(len("<html>你好</html>".encode())))
+
+    async def test_foreign_file_is_not_served(self):
+        status, _, body = await self._request("GET", "/index.html")
+        self.assertEqual(status, 404)
+        self.assertNotIn(b"secret", body)
+
+    async def test_path_traversal_rejected(self):
+        for path in ("/../replay.html", "/%2e%2e/replay.html",
+                     "/replay_share/d2r-aaaaaaaaaaaa.html"):
+            status, _, _ = await self._request("GET", path)
+            self.assertEqual(status, 404, path)
+
+    async def test_missing_own_name_is_404(self):
+        status, _, _ = await self._request("GET", "/d2r-aaaaaaaaaaaa.html")
+        self.assertEqual(status, 404)
+
+    async def test_non_get_methods_rejected(self):
+        status, headers, _ = await self._request("POST", "/d2r-aaaaaaaaaaaa.html")
+        self.assertEqual(status, 405)
+        self.assertEqual(headers["allow"], "GET, HEAD")
+
+    async def test_start_is_idempotent_and_stop_is_clean(self):
+        self.assertTrue(await self.srv.start(), "已在跑时再 start 不应报错")
+        self.assertTrue(self.srv.running)
+        await self.srv.stop()
+        self.assertFalse(self.srv.running)
+        await self.srv.stop()  # 重复 stop 不该抛
+        self.assertTrue(await self.srv.start(), "停掉之后还能重新起")
+        self.assertTrue(self.srv.running)
 
 
 if __name__ == "__main__":

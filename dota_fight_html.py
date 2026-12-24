@@ -2488,7 +2488,11 @@ def main():
         help="窗口起，战斗日志时间轴（= 比赛时间 + combatlog_to_match）",
     )
     ap.add_argument("--to", dest="t1", type=float, required=True, help="窗口止，同上")
-    ap.add_argument("--work", default="/opt/astrbot/data/work/tracework")
+    ap.add_argument(
+        "--work",
+        default="tracework",
+        help="解析产物目录（相对当前目录；插件运行时由主流程传入插件数据目录下的 dota-replay/replays/<比赛ID>）",
+    )
     ap.add_argument("--out", default="fight.html")
     a = ap.parse_args()
     try:

@@ -1351,6 +1351,9 @@ class Dota2Plugin(Star):
         #: 「每 N 场总结」的后台任务。生成总结要调一次大模型（十几秒），
         #: **绝不能**卡在监听推送链路里 —— 那一轮还有别的会话要推。
         self._summary_tasks: set[asyncio.Task] = set()
+        #: 内置回放分享服务（见 :mod:`dota_share`）：``initialize`` 里启动、
+        #: 卸载时停。关闭 / 端口被占时为 None。
+        self._share_server: dota_share.ShareServer | None = None
         #: 启动接管定时任务的后台任务（幂等，见 :meth:`_start_schedule_adopt`）。
         self._sched_adopt_task: asyncio.Task | None = None
         logger.info(
@@ -7181,9 +7184,29 @@ class Dota2Plugin(Star):
     # 录像深度解析：环境检测 / 候选清单 / 单线排队
     # ==================================================================
     def _replay_engine_dir(self) -> str:
-        """解析引擎目录（默认在 ``data/work`` 下，容器重建不丢）。"""
+        """解析引擎与录像缓存目录（默认在插件数据目录下）。
+
+        2026-12-24 插件市场整改：以前默认硬编码 ``/AstrBot/data/work/dota-replay``
+        —— 那既不在插件数据目录里，也只在「容器 + 这个固定挂载点」这一种
+        部署形态下成立。现在默认落在 ``<data_dir>/dota-replay``
+        （``data/plugin_data/astrbot_plugin_dota2/dota-replay``），数据目录
+        本身就是 ``StarTools.get_data_dir()`` 给出的持久化位置。
+        """
         raw = str(self.cfg("replay_engine_dir", "") or "").strip()
-        return raw or dota_replay.DEFAULT_ENGINE_DIR
+        return raw or os.path.join(str(self.data_dir), dota_replay.ENGINE_DIRNAME)
+
+    def _replay_share_dir(self) -> Path:
+        """回放在线分享的落盘目录（插件数据目录下的 ``replay_share/``）。"""
+        return self.data_dir / dota_share.SHARE_SUBDIR
+
+    def _replay_share_port(self) -> int:
+        """内置回放服务监听端口（配置非法时退回默认 6200）。"""
+        try:
+            port = int(self.cfg("replay_share_port", dota_share.DEFAULT_PORT))
+        except (TypeError, ValueError):
+            port = dota_share.DEFAULT_PORT
+        # 端口 0 让系统分配，别的越界值都退回默认
+        return port if 0 <= port <= 65535 else dota_share.DEFAULT_PORT
 
     # ==================================================================
     # 录像解析产物的磁盘回收
@@ -8651,25 +8674,36 @@ class Dota2Plugin(Star):
         return None, "回放文件没能发出去（平台可能不支持文件消息，或文件超限）"
 
     def _publish_replay(self, path: str) -> str:
-        """把回放挂到 AstrBot dashboard 的静态目录，返回可点链接（失败返回空串）。
+        """把回放另存进插件数据目录的分享目录，返回可点链接（失败返回空串）。
 
-        为什么要借 dashboard 的 6185：这台机器没有 nginx，80/443 也不在
-        安全组里，唯一的公网 HTTP 入口就是它，而它的静态资源是匿名可取的
-        （见 :mod:`dota_share` 开头）。**任何一步不成立都只记日志**：
-        链接是附加品，不该让一份已经渲染好的回放因此算失败。
+        落盘位置是 ``<data_dir>/replay_share/``（见 :mod:`dota_share`），
+        由插件自己的内置只读 HTTP 服务对外提供 —— 不再写 AstrBot dashboard
+        的任何目录。
+
+        没配 ``replay_share_base_url``（让用户走自备反代）时，**要求内置服务
+        确实在跑**才发链接：服务没起来还发一个 ``http://IP:端口/...`` 就是
+        一条死链。**任何一步不成立都只记日志**：链接是附加品，不该让一份
+        已经渲染好的回放因此算失败。
         """
         if not self.cfg("replay_share_enabled", True):
+            return ""
+        raw_base = str(self.cfg("replay_share_base_url", "") or "").strip()
+        server = self._share_server
+        if not raw_base and (server is None or not server.running):
+            logger.info("[dota2] 内置回放服务未运行且未配置访问前缀，跳过在线链接")
             return ""
         try:
             link = dota_share.publish(
                 path,
-                base_url=str(self.cfg("replay_share_base_url", "") or ""),
+                share_dir=self._replay_share_dir(),
+                base_url=raw_base,
+                port=self._replay_share_port(),
                 ttl_hours=float(
                     self.cfg("replay_share_ttl_hours", dota_share.DEFAULT_TTL_HOURS)
                 ),
             )
         except Exception as e:  # noqa: BLE001 - 托管失败不能连累回放交付
-            logger.warning(f"[dota2] 回放托管失败：{e}")
+            logger.warning(f"[dota2] 回放分享失败：{e}")
             return ""
         return link or ""
 
@@ -12664,9 +12698,46 @@ class Dota2Plugin(Star):
     # ==================================================================
     # 生命周期
     # ==================================================================
+    async def initialize(self):
+        """插件加载完成后的钩子：启动内置回放分享服务。
+
+        失败（端口被占）只记 warning —— 其余功能照常。延迟到这里而不是
+        ``__init__``：AstrBot 是先构造实例、再在事件循环里调本方法
+        （``star_manager.py``），在这里才能安全地 ``await server.start()``。
+        """
+        await self._start_replay_share_server()
+
+    async def _start_replay_share_server(self) -> None:
+        """启动内置只读回放服务（见 :mod:`dota_share`）。重复调用无害。"""
+        if not self.cfg("replay_share_enabled", True):
+            logger.info("[dota2] 回放在线链接已关闭（replay_share_enabled=false）")
+            return
+        if self._share_server is not None and self._share_server.running:
+            return
+        port = self._replay_share_port()
+        server = dota_share.ShareServer(self._replay_share_dir(), port=port)
+        try:
+            ok = await server.start()
+        except Exception as e:  # noqa: BLE001 - 服务起不来不能挡住插件加载
+            logger.warning(f"[dota2] 内置回放服务启动异常：{e}")
+            ok = False
+        if not ok:
+            return
+        self._share_server = server
+        if port != dota_share.DEFAULT_PORT:
+            logger.info(f"[dota2] 内置回放服务监听端口：{port}")
+
     async def terminate(self):
         """插件被卸载 / 停用时清理后台任务与网络连接。"""
         self._stopping = True
+        # 内置回放服务：先停掉，把监听端口释放出来（否则热重载时新实例绑不上）
+        share_server = self._share_server
+        self._share_server = None
+        if share_server is not None:
+            try:
+                await share_server.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[dota2] 停止内置回放服务出错：{e}")
         # 定时任务的 handler 挂在 AstrBot 的调度器上，插件卸载**不会**自动摘掉。
         # 先立个牌子：热重载或停用之后若还有到点的任务被唤醒，handler 一进门
         # 就靠它退出，而不是往一个已经不属于本实例的会话推消息。

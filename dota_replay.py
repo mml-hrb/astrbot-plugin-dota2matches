@@ -30,9 +30,14 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 T = TypeVar("T")
 
-#: 解析引擎默认位置。放在 ``data/work`` 下是为了**容器重建后不丢**：
-#: 该目录是宿主机挂载进来的，而容器的 /usr 是临时的。
-DEFAULT_ENGINE_DIR = "/AstrBot/data/work/dota-replay"
+#: 解析引擎与录像缓存的默认子目录名 —— 相对**插件数据目录**。
+#:
+#: 插件数据目录由 ``StarTools.get_data_dir()`` 给出，即
+#: ``data/plugin_data/astrbot_plugin_dota2/``（见 ``main._replay_engine_dir``）。
+#: 市场要求持久化数据只能落在这里；在容器部署里它本身就是挂载卷，
+#: 重建容器不丢。2026-12-24 之前这里硬编码的是 ``/AstrBot/data/work/dota-replay``，
+#: 既不在插件数据目录下，换一种部署形态（宿主机直接跑 / Windows）也没有意义。
+ENGINE_DIRNAME = "dota-replay"
 
 #: 候选清单默认展示几波。
 DEFAULT_TOP_N = 4
@@ -70,7 +75,7 @@ class RuntimeStatus:
         lines.append("1. 装 Java 运行时（21 或更高）：")
         lines.append("   `apt-get install -y openjdk-21-jre-headless`")
         lines.append("   或从 https://adoptium.net 下载 Temurin 21 的 JRE 解压到任意目录。")
-        lines.append(f"2. 把解析引擎（classes/ 与 lib/）放到 {self.engine or DEFAULT_ENGINE_DIR}")
+        lines.append(f"2. 把解析引擎（classes/ 与 lib/）放到 {self.engine or ENGINE_DIRNAME}")
         lines.append("3. 装 Python 依赖：`pip install zstandard`")
         lines.append("")
         lines.append(f"装好后可用 `{self.keyword} 复盘 环境` 复查。")
@@ -134,9 +139,9 @@ def check_runtime(engine_dir: str = "", java_path: str = "", keyword: str = "/d2
     用，缺了不影响战报与数据块。需要它的调用方自己用
     :func:`has_fine_exporter` 确认，见 ``dota_fight_html`` 那条链。
     """
-    engine = (engine_dir or DEFAULT_ENGINE_DIR).strip()
+    engine = (engine_dir or "").strip()
     status = RuntimeStatus(engine=engine, keyword=keyword)
-    status.detail.append(f"引擎目录：{engine}")
+    status.detail.append(f"引擎目录：{engine or '（未配置）'}")
 
     # 0) 内置导出器优先：它自带解析能力，**不需要引擎目录，也不需要 JRE**。
     #    这一条是「市场装完就能用」的关键 —— 以前要用户装 159 MB 的 JRE、
@@ -145,17 +150,20 @@ def check_runtime(engine_dir: str = "", java_path: str = "", keyword: str = "/d2
         status.detail.append("解析器：内置 dota-tracks（静态单文件，免 JRE）")
     else:
         # 1) 解析引擎（只有回退到 Java 路径时才检查）
-        need = {
-            "classes/Snap.class": "血量与眼位采样器",
-            "classes/Dump.class": "战斗日志导出器",
-            "classes/Eco.class": "装备快照导出器",
-            "lib/clarity-5.0.1.jar": "Clarity 录像解析库",
-        }
-        for rel, label in need.items():
-            if not os.path.isfile(os.path.join(engine, rel)):
-                status.problems.append(f"解析引擎缺文件：{rel}（{label}）")
-        if not os.path.isdir(os.path.join(engine, "lib")):
-            status.problems.append("解析引擎目录下没有 lib/（jar 依赖）")
+        if not engine:
+            status.problems.append("未配置解析引擎目录（回退 Java 路径时必须指定）")
+        else:
+            need = {
+                "classes/Snap.class": "血量与眼位采样器",
+                "classes/Dump.class": "战斗日志导出器",
+                "classes/Eco.class": "装备快照导出器",
+                "lib/clarity-5.0.1.jar": "Clarity 录像解析库",
+            }
+            for rel, label in need.items():
+                if not os.path.isfile(os.path.join(engine, rel)):
+                    status.problems.append(f"解析引擎缺文件：{rel}（{label}）")
+            if not os.path.isdir(os.path.join(engine, "lib")):
+                status.problems.append("解析引擎目录下没有 lib/（jar 依赖）")
 
         # 2) Java
         java = _resolve_java(engine, java_path)
@@ -211,8 +219,8 @@ def has_fine_exporter(engine_dir: str = "") -> bool:
     """
     if tracks_binary():
         return True
-    engine = (engine_dir or DEFAULT_ENGINE_DIR).strip()
-    return os.path.isfile(os.path.join(engine, "classes", "Fine.class"))
+    engine = (engine_dir or "").strip()
+    return bool(engine) and os.path.isfile(os.path.join(engine, "classes", "Fine.class"))
 
 
 #: 两条路都缺失时给用户看的说明。**现在正常安装不再需要手动装任何东西** ——

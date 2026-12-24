@@ -15,6 +15,7 @@
 - **录制包 `tools/dota-clip/`**：`capture.py` 用 Dota 2 离线回放逐帧导出 TGA + ffmpeg 合成 mp4 并拼成整片，`START.cmd` 双击入口，`runbook.md` 说明。不随包提供运行环境：需用户本机自备 Windows + Steam Dota 2 + Python 3.8+ + ffmpeg。
 - **工具 `make_highlight_reel`**（慢工具，`kind="clip"`）：参数 `match_id` / `focus` / `total_seconds`（默认 150）/ `clip_seconds`（默认 25）/ `max_clips`（默认 12）。后台生成 `dota-clip_<比赛ID>.zip` 发到会话并附执行说明；本地缓存缺 `fine.csv` 时自动重下录像重解析（`run_tracks_all(skip_fine=False)`）。自然语言说「集锦 / 高光」由模型直接选该工具；话题路由高置信词补「集锦」「高光」。
 - 新增 `test_clip_plan.py`（11 项）、`test_clip_tool.py`（5 项）。
+- **插件市场合规整改（2026-12-24，不升版本号）**：录像解析默认目录与缓存从硬编码的 `/AstrBot/data/work/dota-replay` 改到插件数据目录下的 `dota-replay/`；团战回放分享不再写 AstrBot dashboard 的静态目录，改为存到插件数据目录的 `replay_share/`，由插件自带的只读 HTTP 服务（`dota_share.ShareServer`，默认端口 6200，可用 `replay_share_port` 配置，`initialize` 启动 / `terminate` 停止）对外提供在线链接；`test_dota_share.py` 扩到 27 项。
 
 ---
 

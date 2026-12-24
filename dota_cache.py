@@ -138,7 +138,7 @@ def prune_replay_cache(
     """回收 ``engine_dir/replays/`` 下的解析产物。
 
     Args:
-        engine_dir: 引擎目录（``data/work/dota-replay``）。
+        engine_dir: 引擎目录（默认是插件数据目录下的 ``dota-replay``）。
         keep_days: 保留天数。``<= 0`` 表示不按天数删。
         max_bytes: 总体积上限。``<= 0`` 表示不按体积删。
         protect: 不能删的场次（正在被读的 ``match_id``）。**即使超期也不删**：
