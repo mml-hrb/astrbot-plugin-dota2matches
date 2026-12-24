@@ -9,13 +9,20 @@
 
 ---
 
+## v2.11.18.1 — 2026-12-24
+
+- **插件市场合规整改（两条）**：录像解析默认目录与缓存从硬编码的 `/AstrBot/data/work/dota-replay` 改到插件数据目录下的 `dota-replay/`（`data/plugin_data/astrbot_plugin_dota2/dota-replay`）；团战回放分享不再写 AstrBot dashboard 的静态目录，改为存到插件数据目录的 `replay_share/`，由插件自带的只读 HTTP 服务对外提供在线链接。
+- **内置只读回放服务 `dota_share.ShareServer`**（标准库 asyncio，无新依赖）：只认 `GET` / `HEAD` 与 `d2r-<随机>.html`，其余 404 / 405；`initialize` 启动、`terminate` 停止；新增配置 `replay_share_port`（默认 6200），容器部署需映射该端口；没配 `replay_share_base_url` 且服务没起来时不发链接。
+- `test_dota_share.py` 扩到 27 项。
+
+---
+
 ## v2.11.18 — 2026-12-23
 
 - **高光集锦（新功能，独立于团战复盘 HTML）**：新增 `dota_clip_plan.py`，从本地 DEM 产物选段——焦点击杀 / 多杀 / 精彩团战（含「胜率最大拐点」）/ 极限逃生 / 残血反杀 / 救人；按精彩分排序 + 类型配额 + 重叠去重 + 总时长 150 秒 / 单段 25 秒 / 12 段上限（均经工具参数可调）；击杀窗口从「击杀者 ↔ 被杀者」的交手伤害事件回溯（不固定前几秒）；解说模板只用数据事实与英雄中文名。
 - **录制包 `tools/dota-clip/`**：`capture.py` 用 Dota 2 离线回放逐帧导出 TGA + ffmpeg 合成 mp4 并拼成整片，`START.cmd` 双击入口，`runbook.md` 说明。不随包提供运行环境：需用户本机自备 Windows + Steam Dota 2 + Python 3.8+ + ffmpeg。
 - **工具 `make_highlight_reel`**（慢工具，`kind="clip"`）：参数 `match_id` / `focus` / `total_seconds`（默认 150）/ `clip_seconds`（默认 25）/ `max_clips`（默认 12）。后台生成 `dota-clip_<比赛ID>.zip` 发到会话并附执行说明；本地缓存缺 `fine.csv` 时自动重下录像重解析（`run_tracks_all(skip_fine=False)`）。自然语言说「集锦 / 高光」由模型直接选该工具；话题路由高置信词补「集锦」「高光」。
 - 新增 `test_clip_plan.py`（11 项）、`test_clip_tool.py`（5 项）。
-- **插件市场合规整改（2026-12-24，不升版本号）**：录像解析默认目录与缓存从硬编码的 `/AstrBot/data/work/dota-replay` 改到插件数据目录下的 `dota-replay/`；团战回放分享不再写 AstrBot dashboard 的静态目录，改为存到插件数据目录的 `replay_share/`，由插件自带的只读 HTTP 服务（`dota_share.ShareServer`，默认端口 6200，可用 `replay_share_port` 配置，`initialize` 启动 / `terminate` 停止）对外提供在线链接；`test_dota_share.py` 扩到 27 项。
 
 ---
 
