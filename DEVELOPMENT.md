@@ -4491,6 +4491,21 @@ y 轴翻转 = (24576 - worldY) × 0.3125
 
 离线回归：`python -m unittest test_dota_share -v`（全部临时目录 / 本机回环，不联网、不写宿主）。
 
+### 高光集锦直出视频（`dota_clip_video`）+ 录制包兜底
+
+`make_highlight_reel` 的产出有两条路（2026-12-24 加）：
+
+1. **本机直出视频**：跑 bot 的这台机器满足「Windows + 找得到 dota2.exe 与 ffmpeg + Dota 2 没在运行」→
+   `dota_clip_video.export_video` 调 `tools/dota-clip/capture.py <task.json> --out <out_dir>/clips` 录出视频，
+   发 `<match_id>_highlights.mp4`。
+2. **录制包 zip（兜底）**：不满足条件、录制失败、视频发不出去 → 照旧发 zip（`START.cmd` / `capture.py` / `runbook.md`）。
+
+- 条件判定只用 `capture.py` 自己的 `find_dota2` / `find_ffmpeg` / `dota_running`（`dota_clip_video._load_capture()` 以模块方式加载），不另写一套；配置 `clip_video_auto`（默认 true）、`clip_dota2_path`、`clip_ffmpeg_path`。
+- 成功判定看 `clips/result.json` 里的 `combined` 文件是否存在，不只看退出码（退出码 1＝部分段成功，仍有整片可发）。
+- 录制超时（默认 1800 秒）用 `taskkill /T /F` 连同 Dota 2 子进程一起收掉，然后回退 zip；日志留在 `<out_dir>/capture.log`。
+- 非 Windows 的 bot 机器（Linux 服务器常态）判定直接是「不具备条件」，静默走 zip、不加说明；Windows 上却没直出时（缺 dota2 / ffmpeg / Dota 2 正开着）在 zip 用法末尾带一句原因。
+- 离线回归：`python -m unittest test_clip_video -v`（14 项：假 capture 模块测检测；假脚本测成功 / 部分成功 / 预检失败 / 超时 / 缺脚本）。
+
 ### 决定性动作聚焦（`ev` → 压暗其余）
 
 一波团十来个技能同时放，光看特效分不出这波靠什么赢。所以让模型在每条解说里标出它讲的是哪几个动作，播到那段就把**其余特效压暗**（不是把主角调亮：整层是 `lighter` 加色混合，再往亮推很快糊成一片白）。

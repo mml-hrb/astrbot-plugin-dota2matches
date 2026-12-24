@@ -489,6 +489,24 @@
     "default": 72,
     "hint": "每次生成新回放时顺手清掉 replay_share/ 里过期的。放太久没意义（录像本身也只留两周）。填 0 表示不自动清理。"
   },
+  "clip_video_auto": {
+    "description": "集锦本机直出视频",
+    "type": "bool",
+    "default": true,
+    "hint": "生成高光集锦时先检测跑 bot 的这台机器：Windows + 找得到 dota2.exe 与 ffmpeg + Dota 2 没在运行 → 直接用 Dota 2 离线回放录成 mp4，把视频发到会话（会弹出 Dota 2 窗口，录几分钟）；不满足或录制失败 → 照旧发录制包 zip。关掉则永远只发录制包。"
+  },
+  "clip_dota2_path": {
+    "description": "dota2.exe 路径（集锦自动录制用）",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动找：DOTA2_PATH 环境变量 → Steam 注册表 / 常见库路径。国服客户端等特殊安装填到 dota2.exe 的完整路径。"
+  },
+  "clip_ffmpeg_path": {
+    "description": "ffmpeg 路径（集锦自动录制用）",
+    "type": "string",
+    "default": "",
+    "hint": "留空依次找：tools/dota-clip/ 同目录的 ffmpeg.exe → PATH 里的 ffmpeg。"
+  },
   "watch_enabled": {
     "description": "启用比赛监听",
     "type": "bool",

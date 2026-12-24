@@ -9,6 +9,13 @@
 
 ---
 
+## v2.11.20 — 2026-12-24
+
+- **高光集锦支持「本机直出视频」**：生成集锦时先检测跑 bot 的这台机器能不能直接录视频（Windows + 找得到 dota2.exe 与 ffmpeg，且 Dota 2 没在运行）—— 能就直接用 Dota 2 离线回放录成 mp4，把**视频**发到会话；不能、或录制失败 / 视频发不出去，照旧发录制包 zip（包里的 `START.cmd` / `capture.py` / `runbook.md` 不变）。
+- 新增 `dota_clip_video.py`（环境检测 + 调 `capture.py` + 超时收进程）；新增配置 `clip_video_auto`（默认开）、`clip_dota2_path`、`clip_ffmpeg_path`；新增 `test_clip_video.py`（14 项）。Windows 上没直出的原因单独发一条 bot 文案说明，不写进 zip。README 补上「高光集锦」一节。
+
+---
+
 ## v2.11.19 — 2026-12-24
 
 - **插件市场合规整改（两条）**：录像解析默认目录与缓存从硬编码的 `/AstrBot/data/work/dota-replay` 改到插件数据目录下的 `dota-replay/`（`data/plugin_data/astrbot_plugin_dota2/dota-replay`）；团战回放分享不再写 AstrBot dashboard 的静态目录，改为存到插件数据目录的 `replay_share/`，由插件自带的只读 HTTP 服务对外提供在线链接。

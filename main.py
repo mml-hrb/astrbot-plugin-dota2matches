@@ -50,6 +50,7 @@ try:  # 插件目录被作为包加载时的相对导入
         dota_cache,
         dota_chat,
         dota_clip_plan,
+        dota_clip_video,
         dota_conv,
         dota_cron,
         dota_dem_facts,
@@ -129,6 +130,7 @@ except ImportError:  # 兜底：以普通模块方式加载时（把插件目录
     import dota_cache  # type: ignore[no-redef]
     import dota_chat  # type: ignore[no-redef]
     import dota_clip_plan  # type: ignore[no-redef]
+    import dota_clip_video  # type: ignore[no-redef]
     import dota_conv  # type: ignore[no-redef]
     import dota_cron  # type: ignore[no-redef]
     import dota_dem_facts  # type: ignore[no-redef]
@@ -5327,11 +5329,12 @@ class Dota2Plugin(Star):
             return (
                 f"{note}\n"
                 "结果会由插件**直接发到本会话**，不需要再调用这个工具。"
-                "回复时请：① 简短告诉用户「集锦录制包正在生成，稍后发到本群」；"
-                "② 提前把执行要求说清 —— 录制包要在用户自己那台装有 Dota 2 的 Windows 电脑上跑，"
-                "那台电脑上的 Python 3.8+ 和 ffmpeg 要用户自己准备好（插件不提供运行环境），"
-                "先把正在运行的 Dota 2 关掉，再把 zip 整个解压、双击 START.cmd。"
-                "**不要**说「视频已经生成 / 已经剪好」—— 现在只是开始生成录制包。"
+                "回复时请：① 简短告诉用户「高光集锦正在生成，稍后发到本群」；"
+                "② 产出由插件自己判断：跑 bot 的这台机器能直接录视频就发视频，"
+                "不能就发录制包 zip（那时要把执行要求说清 —— 在用户自己那台装有 Dota 2 的 "
+                "Windows 电脑上解压，那台电脑的 Python 3.8+ 和 ffmpeg 要用户自己准备，"
+                "先关掉 Dota 2，再双击 START.cmd）。"
+                "**不要**说「视频已经生成 / 已经剪好」—— 现在只是开始生成。"
             )
 
         key = self._parse_task_key(umo, match_id, uid)
@@ -5422,8 +5425,9 @@ class Dota2Plugin(Star):
 
         task.add_done_callback(_forget)
         return (
-            f"⏳ 已开始为比赛 {match_id} 生成高光集锦录制包"
-            "（没解析过的局要先下录像解析，可能要等一两分钟），完成后把 zip 和用法直接发到本会话。"
+            f"⏳ 已开始为比赛 {match_id} 生成高光集锦"
+            "（没解析过的局要先下录像解析，可能要等一两分钟），完成后直接把视频发到本会话"
+            "（本机没法直接录视频时改发录制包 zip）。"
         )
 
     async def _clip_job(self, umo: str, match_id: int, focus: str, limits: dict) -> None:
@@ -5553,10 +5557,11 @@ class Dota2Plugin(Star):
             await self._send_to_session(umo, note)
             return
 
-        # 6) 打包（任务 + 录制脚本 + 说明）→ 发文件 → 发执行说明
+        # 6) 任务文件 + 录制脚本先写好（直出视频用它们，打 zip 也拷它们）；再拼焦点显示名
         out_dir = Path(self.data_dir) / "dota-clip" / str(match_id)
         out_dir.mkdir(parents=True, exist_ok=True)
-        dota_clip_plan.write_task(str(out_dir / f"{match_id}.clip.json"), task)
+        task_path = out_dir / f"{match_id}.clip.json"
+        dota_clip_plan.write_task(str(task_path), task)
         tool_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "tools", "dota-clip"
         )
@@ -5565,13 +5570,6 @@ class Dota2Plugin(Star):
             if not os.path.isfile(src):
                 raise FileNotFoundError(f"集锦录制包缺少随包文件：{src}")
             shutil.copyfile(src, str(out_dir / name))
-        zip_path = Path(self.data_dir) / "dota-clip" / f"dota-clip_{match_id}.zip"
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name in ("START.cmd", f"{match_id}.clip.json", "capture.py", "runbook.md"):
-                zf.write(str(out_dir / name), arcname=f"dota-clip_{match_id}/{name}")
-        logger.info(
-            f"[dota2] 比赛 {match_id} 集锦录制包已生成：{zip_path}（{len(clips)} 段）"
-        )
 
         # 焦点显示名（focus pid → 该玩家英雄的中文名）
         hero_cn: dict[int, str] = {}
@@ -5588,6 +5586,68 @@ class Dota2Plugin(Star):
             hero_cn.get(int(pid), f"pid {pid}") for pid in (focus_info.get("pids") or [])
         ) or "—"
         focus_source = "点名" if focus_info.get("source") == "explicit" else "MVP 自动"
+
+        # 7) 本机能不能直接导出视频？能 → 后台用 Dota 2 离线回放录成 mp4 发视频；
+        #    不能（或录制失败）→ 照旧走下面的录制包 zip。
+        local_note = ""
+        env = None
+        if self.cfg("clip_video_auto", True):
+            try:
+                env = await asyncio.to_thread(
+                    dota_clip_video.detect_env,
+                    str(self.cfg("clip_dota2_path", "") or "").strip(),
+                    str(self.cfg("clip_ffmpeg_path", "") or "").strip(),
+                )
+            except Exception as e:  # noqa: BLE001 - 检测失败只当「不具备条件」
+                logger.warning(f"[dota2] 集锦直出视频环境检测失败：{e}")
+                env = None
+        if env is not None and env.ok:
+            await self._send_to_session(
+                umo,
+                "🎬 本机具备导出条件，正在用 Dota 2 离线回放直接录视频"
+                f"（{len(clips)} 段，约要几分钟；期间别开 Dota 2）。",
+            )
+            ok, mp4, why = await dota_clip_video.export_video(
+                task_path, out_dir, dota2=env.dota2, ffmpeg=env.ffmpeg,
+            )
+            if ok and mp4:
+                sent_video = await self._send_file(umo, mp4, f"{match_id}_highlights.mp4")
+                if sent_video:
+                    logger.info(
+                        f"[dota2] 比赛 {match_id} 集锦视频已直出发出：{mp4}（{len(clips)} 段）"
+                    )
+                    await self._send_to_session(
+                        umo, self._clip_video_text(task, focus_txt, focus_source)
+                    )
+                    return
+                logger.warning(f"[dota2] 比赛 {match_id} 集锦视频发送失败：{mp4}")
+                await self._send_to_session(
+                    umo,
+                    "⚠️ 视频录好了，但文件消息没能发出去（平台可能不支持视频或太大），改发录制包。",
+                )
+            else:
+                logger.warning(f"[dota2] 比赛 {match_id} 集锦直出视频失败：{why}")
+                await self._send_to_session(
+                    umo, f"⚠️ 本机自动录制没成功（{why}），改发录制包给你自己录。"
+                )
+        elif env is not None and env.platform == "nt" and not env.ok:
+            # Windows 上却没直出 —— 缺 dota2 / ffmpeg，或 Dota 2 正开着。
+            # 原因作为一条单独的 bot 文案发出去（不塞进 zip，也不混进 zip 的用法说明）。
+            local_note = env.reason
+
+        # 8) 录制包（任务 + 录制脚本 + 说明）→ 发 zip → 发执行说明
+        if local_note:
+            await self._send_to_session(
+                umo,
+                f"ℹ️ 这次没直接录视频：{local_note}。改发录制包，你在自己那台装了 Dota 2 的电脑上录。",
+            )
+        zip_path = Path(self.data_dir) / "dota-clip" / f"dota-clip_{match_id}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name in ("START.cmd", f"{match_id}.clip.json", "capture.py", "runbook.md"):
+                zf.write(str(out_dir / name), arcname=f"dota-clip_{match_id}/{name}")
+        logger.info(
+            f"[dota2] 比赛 {match_id} 集锦录制包已生成：{zip_path}（{len(clips)} 段）"
+        )
 
         sent = await self._send_file(umo, str(zip_path), f"dota-clip_{match_id}.zip")
         if not sent:
@@ -5706,6 +5766,35 @@ class Dota2Plugin(Star):
             f"4. 成片：clips\\{task.get('match_id')}_highlights.mp4（各分段 clips\\h01.mp4 …，"
             "结果清单 clips\\result.json）。",
         ]
+        warnings = task.get("warnings") or []
+        if warnings:
+            lines += ["", "备注：" + "；".join(str(w) for w in warnings)]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _clip_video_text(task: dict, focus_txt: str, focus_source: str) -> str:
+        """直接发出 mp4 之后跟的那条说明：这次剪了什么（不用用户再做任何事）。"""
+        clips = task.get("clips") or []
+        total = sum(float(c["t1"]) - float(c["t0"]) for c in clips)
+        by_kind: dict[str, int] = {}
+        for c in clips:
+            by_kind[c["kind"]] = by_kind.get(c["kind"], 0) + 1
+        kind_zh = (
+            ("focus_kill", "焦点击杀"), ("multi_kill", "多杀"), ("teamfight", "团战"),
+            ("escape", "极限逃生"), ("clutch_kill", "残血反杀"), ("rescue", "救人"),
+        )
+        mix = " · ".join(f"{zh} {by_kind[k]}" for k, zh in kind_zh if by_kind.get(k))
+        lines = [
+            f"🎬 高光集锦：比赛 {task.get('match_id')}"
+            f"（{len(clips)} 段 · 共 {total:.0f} 秒 · 本机直出）",
+            f"焦点：{focus_txt}（{focus_source}）；类型：{mix}",
+            "",
+        ]
+        head = clips[:6]
+        for c in head:
+            lines.append(f"· {c.get('label') or c.get('caption') or c.get('kind')}")
+        if len(clips) > len(head):
+            lines.append(f"· ……还有 {len(clips) - len(head)} 段")
         warnings = task.get("warnings") or []
         if warnings:
             lines += ["", "备注：" + "；".join(str(w) for w in warnings)]
