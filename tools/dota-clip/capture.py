@@ -16,7 +16,8 @@
            startmovie <id> wav tga framerate <fps> → demo_resume →
            按帧数录满 → demo_pause → endmovie → ffmpeg（字幕烧进画面）
   5. 拼片：所有段转完后用 concat 拼成一个整片 `<match_id>_highlights.mp4`
-  6. 收尾（无论成败）：恢复控制台变量、还原/删除 GSI 配置、退出游戏、删拷入的 dem
+  6. 收尾（无论成败）：恢复控制台变量、退出游戏（等进程完全退出）、
+           还原 Dota 2 设置文件（录前快照）、还原/删除 GSI 配置、删拷入的 dem
 
 注意：``demo_gototick`` 要的是 **demo tick**（= net tick − net_tick_offset）；
 GSI 的 ``map.clock_time`` 仍是「号角为 0」的整秒 = ``t − start_offset``。
@@ -24,6 +25,12 @@ GSI 的 ``map.clock_time`` 仍是「号角为 0」的整秒 = ``t − start_offs
 只动这几样东西：``%TEMP%\\dota-clip``、out 目录、``game/dota/replays/<dem>``、
 ``game/dota/cfg/gamestate_integration/gamestate_integration_d2clip.cfg``、
 ``game/dota/movie`` 下本次录出来的帧。
+
+录制期间会临时改、收尾一定还原/删除的：``CONSOLE_VARS`` 里的控制台变量（``fps_max`` 等，
+quit 前逆序恢复并回读确认）；Dota 2 的用户设置文件（``game/dota/cfg`` 与
+``Steam/userdata/<id>/570/{local,remote}/cfg`` 顶层的 video.txt / config.cfg 等）——
+``-w/-h/-windowed`` 改的分辨率、``fps_max`` 等改的帧率，Dota 2 正常退出时会把它们写回
+这些文件，所以录前整份拍快照，**等游戏进程退出之后**再覆盖回去（抢在退出前还原会被它再写一遍）。
 
 时间轴约定：task 里 ``net_tick = t × 30``（产物 t 轴 = net_tick/30，含赛前）；
 GSI 的 ``map.clock_time`` 是「号角为 0」的整秒 = ``t − start_offset``。
@@ -320,17 +327,32 @@ class Console:
             self.pos = len(self.lines)
 
     def get(self, name: str, timeout: float = 2.5) -> str | None:
-        """读取控制台变量；Source 里直接输入变量名会回显 name = value。"""
+        """读取控制台变量；读不到（超时 / 回显里没有 ``=``）返回 None。
+
+        只认**带 ``=`` 的行**：netcon 可能会把输入的那条命令原样回显（只有名字没有
+        值），旧实现取第一条含 name 的行，撞上回显就解析不出值、原值记成 None，
+        于是后面 restore() 直接跳过 —— 「改了设置没改回去」就是这么来的。
+        """
+        deadline = time.time() + timeout
+        with self.cond:
+            self.pos = len(self.lines)
         try:
-            with self.cond:
-                self.pos = len(self.lines)
             self.send(name)
-            line = self.wait_line(name, timeout)
-        except (TimeoutError, OSError):
+        except OSError:
             return None
-        if "=" in line:
-            return line.split("=", 1)[1].strip()
-        return None
+        with self.cond:
+            while True:
+                for i in range(self.pos, len(self.lines)):
+                    line = self.lines[i]
+                    if name in line and "=" in line:
+                        self.pos = i + 1
+                        value = parse_cvar_echo(line)
+                        if value is not None:
+                            return value
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
+                self.cond.wait(min(left, 0.3))
 
     def close(self) -> None:
         try:
@@ -339,26 +361,216 @@ class Console:
             pass
 
 
+def parse_cvar_echo(line: str) -> str | None:
+    """从控制台回显里取出变量值。
+
+    兼容两种格式：``name = 1`` 与 Source 的 ``"name" = "1" ( def. "1" )``。
+    """
+    if "=" not in line:
+        return None
+    raw = line.split("=", 1)[1].strip()
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        if end > 0:
+            return raw[1:end] or None
+    token = raw
+    for sep in (" ", "\t", "("):
+        idx = token.find(sep)
+        if idx >= 0:
+            token = token[:idx]
+    token = token.strip().strip('"')
+    return token or None
+
+
+def _same_cvar_value(a: str | None, b: str | None) -> bool:
+    """两个回显值算不算同一个值（数值按浮点比，避免 120 与 120.000000 误判）。"""
+    if a is None or b is None:
+        return False
+    if a.strip().lower() == b.strip().lower():
+        return True
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return False
+
+
 class ConsoleVars:
-    """改控制台变量前记原值，收尾逆序恢复。"""
+    """改控制台变量前记原值，收尾逆序恢复（带回读确认）。"""
 
     def __init__(self, con: Console) -> None:
         self.con = con
         self.saved: dict[str, str | None] = {}
 
-    def set(self, name: str, value: str) -> None:
-        if name not in self.saved:
-            self.saved[name] = self.con.get(name)
-        self.con.send(f"{name} {value}")
+    def set(self, name: str, value: str) -> bool:
+        """把变量设成 value，记下原值（能读到的话）。
 
-    def restore(self) -> None:
+        原值读不到**照样设**：录制要靠这些变量（``sv_cheats`` 等）；万一读不到，
+        收尾还有设置文件快照兜底（游戏退出后把 video.txt / config.cfg 等覆盖回录前）。
+        返回值恒为 True，保留是为了调用方兼容。
+        """
+        if name not in self.saved:
+            orig = self.con.get(name)
+            if orig is None:
+                orig = self.con.get(name, timeout=4.0)
+            if orig is None:
+                log(f"{name}：读不到原值，照样设成 {value}（收尾靠设置文件快照还原）")
+            self.saved[name] = orig
+        self.con.send(f"{name} {value}")
+        return True
+
+    def restore(self) -> list[str]:
+        """按原值逆序恢复并回读确认；返回没能确认恢复的变量名列表。"""
+        failed: list[str] = []
         for name, orig in reversed(list(self.saved.items())):
             if orig is None:
+                failed.append(name)
                 continue
             try:
                 self.con.send(f"{name} {orig}")
             except OSError as e:
                 log(f"恢复 {name} 失败：{e}")
+                failed.append(name)
+                continue
+            # 控制台命令有一帧延迟：立刻回读可能还是刚改的值，多读几次等它变回来
+            got: str | None = None
+            for _ in range(5):
+                time.sleep(0.15)
+                got = self.con.get(name, timeout=2.0)
+                if _same_cvar_value(got, orig):
+                    break
+            else:
+                failed.append(name)
+                log(f"恢复 {name} 未确认：想恢复 {orig!r}，回读到 {got!r}")
+        return failed
+
+
+# ------------------------------------------------------------------ Dota 2 用户设置快照
+
+#: userdata/<id>/570 下放 Dota 2 设置文件的子目录（2024 起 video.txt 等挪到了这里）
+USERDATA_CFG_SUBDIRS = ("local/cfg", "remote/cfg")
+
+
+def dota_cfg_dirs(game_dir: str) -> list[str]:
+    """列出要拍快照的 Dota 2 设置目录（可能还不存在的也算候选，交给 UserCfgGuard 处理）。
+
+    - ``<game>/dota/cfg``：老位置（config.cfg 等）
+    - ``<Steam>/userdata/<id>/570/{local,remote}/cfg``：新版位置（video.txt 等）
+
+    ``--insecure`` 启动时 Dota 2 忽略 Steam 云；这里只处理本机磁盘上的文件。
+    """
+    dirs: list[str] = []
+    game_cfg = os.path.join(game_dir, "dota", "cfg")
+    if os.path.isdir(game_cfg):
+        dirs.append(game_cfg)
+    roots: list[str] = []
+    # 游戏在这个库里：…/steamapps/common/dota 2 beta/game → 往上 4 层是 Steam 根
+    try:
+        roots.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(game_dir))))),
+            "userdata",
+        ))
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                steam = winreg.QueryValueEx(key, "SteamPath")[0]
+                roots.append(os.path.join(str(steam), "userdata"))
+        except Exception:  # noqa: BLE001
+            pass
+    for base in (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                 os.environ.get("ProgramFiles", r"C:\Program Files"), r"D:\Steam", r"E:\Steam"):
+        roots.append(os.path.join(base, "Steam", "userdata"))
+    seen: set[str] = set()
+    for ud in roots:
+        key = os.path.normcase(os.path.abspath(ud))
+        if key in seen:
+            continue
+        seen.add(key)
+        for acc in glob.glob(os.path.join(ud, "*", "570")):
+            for sub in USERDATA_CFG_SUBDIRS:
+                p = os.path.join(acc, *sub.split("/"))
+                pk = os.path.normcase(p)
+                if pk not in {os.path.normcase(d) for d in dirs}:
+                    dirs.append(p)  # 目录可能还不存在（游戏这次才写出来）→ 也盯着
+    return dirs
+
+
+class UserCfgGuard:
+    """录前给 Dota 2 的配置文件拍快照，游戏进程退出后再把被改动的还原。
+
+    为什么需要：``-w/-h/-windowed`` 改分辨率、控制台变量改帧率，
+    Dota 2 退出时会把当前值写进 ``video.txt`` / ``config.cfg``（可能在 ``game/dota/cfg``，
+    也可能在 ``userdata/<id>/570/local/cfg``）。控制台变量可以在 quit 前恢复，
+    分辨率是启动参数改的、没有变量可恢复，只能退出后用快照盖回去。
+    只处理各目录**顶层文件**；``gamestate_integration`` 子目录由调用方单独备份/还原。
+    录前不存在的候选目录（游戏这次新建）也在盯：里面录完多出来的文件同样删掉。
+    """
+
+    MAX_FILE_BYTES = 4 * 1024 * 1024
+
+    def __init__(self, dirs: list[str]) -> None:
+        self.existing_dirs: list[str] = []
+        self.missing_dirs: list[str] = []
+        self.snap: dict[str, bytes] = {}
+        for d in dirs:
+            if not os.path.isdir(d):
+                self.missing_dirs.append(d)
+                continue
+            try:
+                names = os.listdir(d)
+            except OSError as e:
+                log(f"读不了设置目录 {d}（跳过快照）：{e}")
+                continue
+            self.existing_dirs.append(d)
+            for name in names:
+                p = os.path.join(d, name)
+                try:
+                    if os.path.isfile(p) and os.path.getsize(p) <= self.MAX_FILE_BYTES:
+                        with open(p, "rb") as fh:
+                            self.snap[p] = fh.read()
+                except OSError:
+                    pass
+
+    def restore(self) -> list[str]:
+        """录前有、录完变了的写回原样；录前没有、录完多出来的删掉。返回动过的路径。"""
+        changed: list[str] = []
+        for p, data in self.snap.items():
+            try:
+                with open(p, "rb") as fh:
+                    cur = fh.read()
+            except OSError:
+                cur = None
+            if cur == data:
+                continue
+            try:
+                with open(p, "wb") as fh:
+                    fh.write(data)
+                changed.append(p)
+            except OSError as e:
+                log(f"还原 {p} 失败：{e}")
+        # 原有目录：只删录前没有的新文件；录前不存在的目录（missing）：里面全是这次生成的
+        targets = [(d, True) for d in self.existing_dirs] + [(d, False) for d in self.missing_dirs]
+        for d, must_exist in targets:
+            if must_exist and not os.path.isdir(d):
+                continue
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                p = os.path.join(d, name)
+                if p in self.snap:
+                    continue
+                try:
+                    if not os.path.isfile(p) or os.path.getsize(p) > self.MAX_FILE_BYTES:
+                        continue
+                    os.remove(p)
+                    changed.append(p)
+                except OSError as e:
+                    log(f"删除录制期间新生成的 {p} 失败：{e}")
+        return changed
 
 
 # ------------------------------------------------------------------ ffmpeg
@@ -634,6 +846,11 @@ def main(argv: list[str] | None = None) -> int:
             log(f"  {c.get('id')} {c.get('kind')} {c['t0']:.1f}-{c['t1']:.1f} tick {c['net_tick0']}-{c['net_tick1']} | {c.get('label')}")
         return 0
 
+    # ---- 录前快照 Dota 2 设置文件（-w/-h/-windowed 改的分辨率、fps_max 等会被游戏写回）----
+    cfg_dirs = dota_cfg_dirs(game_dir)
+    cfg_guard = UserCfgGuard(cfg_dirs)
+    log(f"已快照 Dota 2 设置文件 {len(cfg_guard.snap)} 个（目录 {len(cfg_guard.existing_dirs)} 个）")
+
     # ---- 备料：dem ----
     dem_name = str(dem.get("name") or f"{task.get('match_id')}.dem")
     stem = os.path.splitext(dem_name)[0]
@@ -861,9 +1078,13 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if cvar is not None:
             try:
-                cvar.restore()
+                bad = cvar.restore()
+                if bad:
+                    log("没能确认恢复的变量：" + "、".join(bad))
             except Exception as e:  # noqa: BLE001
                 log(f"恢复控制台变量出错：{e}")
+            # 给控制台留出处理时间再退出，别把 restore 的命令和 quit 挤在同一拍里
+            time.sleep(0.3)
         if con is not None:
             try:
                 con.send("quit")
@@ -877,6 +1098,19 @@ def main(argv: list[str] | None = None) -> int:
                     proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+        # 必须等游戏进程退出后再还原设置文件：Dota 2 正常退出时会写一次 video.txt / config.cfg，
+        # 抢在它前面还原会被它再盖回去
+        try:
+            fixed = cfg_guard.restore()
+            if fixed:
+                names = "、".join(sorted({os.path.basename(p) for p in fixed}))
+                log(f"已还原 Dota 2 设置文件（{len(fixed)} 个）：{names}")
+        except Exception as e:  # noqa: BLE001
+            log(f"还原 Dota 2 设置文件出错：{e}")
         if con is not None:
             con.close()
         if srv is not None:

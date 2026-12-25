@@ -4503,8 +4503,16 @@ y 轴翻转 = (24576 - worldY) × 0.3125
 - 条件判定只用 `capture.py` 自己的 `find_dota2` / `find_ffmpeg` / `dota_running`（`dota_clip_video._load_capture()` 以模块方式加载），不另写一套；配置 `clip_video_auto`（默认 true）、`clip_dota2_path`、`clip_ffmpeg_path`。
 - 成功判定看 `clips/result.json` 里的 `combined` 文件是否存在，不只看退出码（退出码 1＝部分段成功，仍有整片可发）。
 - 录制超时（默认 1800 秒）用 `taskkill /T /F` 连同 Dota 2 子进程一起收掉，然后回退 zip；日志留在 `<out_dir>/capture.log`。
-- 非 Windows 的 bot 机器（Linux 服务器常态）判定直接是「不具备条件」，静默走 zip、不加说明；Windows 上却没直出时（缺 dota2 / ffmpeg / Dota 2 正开着）在 zip 用法末尾带一句原因。
+- 非 Windows 的 bot 机器（Linux 服务器常态）判定直接是「不具备条件」，静默走 zip、不加说明；Windows 上却没直出时（缺 dota2 / ffmpeg / Dota 2 正开着）在 zip 之前单独发一条 bot 文案说明原因（不写进 zip / 用法说明）。
 - 离线回归：`python -m unittest test_clip_video -v`（14 项：假 capture 模块测检测；假脚本测成功 / 部分成功 / 预检失败 / 超时 / 缺脚本）。
+
+### 录制结束后把 Dota 2 设置还原（`capture.py`，2026-12-25）
+
+录制会临时改设置，两处根因、两层修复：
+
+1. **控制台变量没恢复**：`Console.get` 旧实现取「第一条含变量名的行」，撞上命令回显（只有名字没有 `=`）→ 解析失败返回 None → `saved[name]=None` → `restore()` 跳过。现改为只认含 `=` 的行并用 `parse_cvar_echo` 解析（兼容 `name = 1` 与 `"name" = "1" ( def. "1" )`）；`restore()` 逆序写回后回读确认，差一个字段就报 `没能确认恢复的变量：…`；`quit` 前留 0.3s。读不到原值的变量**照样设**（录制需要），只在收尾列进失败清单交给下一层兜底。
+2. **分辨率会被 `-w/-h/-windowed` 持久化**：Dota 2 退出时把分辨率写回 `video.txt`、把 archived convar（`fps_max` 等）写回 `config.cfg` —— 这些文件可能在 `game/dota/cfg/`，也可能在 `Steam/userdata/<id>/570/{local,remote}/cfg/`（2024 起挪位）。所以录前用 `UserCfgGuard` 对这些目录**顶层文件**拍快照，**等游戏进程完全退出后**再覆盖还原（录前没有、录完多出来的删掉；`gamestate_integration` 子目录仍由 GSI 那套单独还原）。顺序不能抢：抢在退出前还原会被退出时那次写盘盖回去。
+- 离线回归：`python -m unittest test_clip_capture -v`（13 项：回显解析 5 / ConsoleVars 4 / UserCfgGuard + 目录发现 4）。
 
 ### 决定性动作聚焦（`ev` → 压暗其余）
 

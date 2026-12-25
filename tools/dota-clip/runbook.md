@@ -87,7 +87,11 @@ H.264 + AAC。所有段转完后用 concat 拼成整片。
   `game/dota/cfg/gamestate_integration/gamestate_integration_d2clip.cfg`（脚本写、结束删）、
   `game/dota/movie/` 下本次前缀 `h01…` 的帧（脚本录、转完删）、`%TEMP%\dota-clip\`、`--out` 目录。
   游戏目录里其它文件一律不动。
-- 不强杀正在运行的 `dota2.exe`；不改用户 Steam / Dota 设置。
+- 录制期间会临时改 Dota 2 设置，正常收尾全部还原：控制台变量（`fps_max` 等，退出前逆序恢复并回读确认）、
+  启动参数 `-w/-h/-windowed` 改的分辨率；设置文件（`game/dota/cfg` 与
+  `Steam/userdata/<id>/570/{local,remote}/cfg` 下的 video.txt / config.cfg 等）录前拍快照，
+  等游戏进程完全退出后再覆盖回去（日志有「已还原 Dota 2 设置文件」才算走完）。
+- 不强杀正在运行的 `dota2.exe`；不留下改过的设置。
 - 不联网上传任何东西（脚本只下载任务里给的 dem 地址）。
 
 ## 6. 参数（可选）
